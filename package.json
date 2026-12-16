@@ -1,6 +1,6 @@
 {
   "name": "@notpdpton/dsh-net-proxy",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "让 DSH 自身的网络请求走代理。",
   "icon": "./icon.svg",

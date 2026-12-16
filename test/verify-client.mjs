@@ -87,7 +87,7 @@ client.apply(ctx)
 
 await section('registration shape', () => {
   const slots = registrations.filter((entry) => entry.kind === 'slot')
-  // Two surfaces: the settings page, and the read-only chip in the composer tool row.
+  // Two surfaces: the settings page, and the clickable enable switch in the composer tool row.
   // They are separate seats with separate jobs, so count them by name rather than in total.
   const page = slots.find((entry) => entry.options?.name === 'settings.section')
   const chip = slots.find((entry) => entry.options?.name === 'conversation.input.left')
@@ -298,8 +298,21 @@ await section('composer chip', () => {
   // label, and a chip that is taller than its neighbour pushes the row out of line.
   check('the chip matches the row height', /\.npdpx-chip \{[^}]*height: 28px/.test(chipCss))
   check('the chip matches the row type size', /\.npdpx-chip \{[^}]*font-size: 13px/.test(chipCss))
-  // A read-only indicator: a pointer cursor or a hover fill would promise a control.
-  check('the chip promises no interaction', /\.npdpx-chip \{[^}]*cursor: default/.test(chipCss) && !/\.npdpx-chip:hover/.test(chipCss))
+  // The chip is a control: the pointer cursor, hover fill and focus ring are the
+  // affordances that tell the user it can be clicked instead of only read.
+  check('the chip promises interaction', /\.npdpx-chip \{[^}]*cursor: pointer/.test(chipCss) && /\.npdpx-chip:hover/.test(chipCss))
+  check('the chip has a visible keyboard focus', /\.npdpx-chip:focus-visible \{[^}]*outline:/.test(chipCss))
+  check('the chip hit area is padded without leaving the row', /\.npdpx-chip \{[^}]*padding: 0 6px/.test(chipCss))
+  check('the chip text uses a contrast-safe ink, not tertiary',
+    /\.npdpx-chip \{[^}]*color: var\(--dsw-alias-label-secondary\)/.test(chipCss)
+      && !/\.npdpx-chip \{[^}]*color: var\(--dsw-alias-label-tertiary\)/.test(chipCss))
+  check('the success dot requires an actually routed policy',
+    /\.npdpx-chip\[data-on="true"\]\[data-active="true"\] \.npdpx-chipDot/.test(chipCss)
+      && /\.npdpx-chip\[data-on="true"\]\[data-active="false"\] \.npdpx-chipDot/.test(chipCss)
+      && !/\.npdpx-chip\[data-on="true"\] \.npdpx-chipDot/.test(chipCss))
+  check('the error label is allowed to be wider than the quiet label',
+    /\.npdpx-chip\[data-error="true"\] \{[^}]*max-width: 220px/.test(chipCss))
+  check('the chip CSS has no busy-state pulse or progress cursor', !/aria-busy|chip-pulse|aria-disabled/.test(chipCss))
   // The label gives way before the controls beside it do.
   check('the chip label truncates rather than grows', /\.npdpx-chipText \{[^}]*text-overflow: ellipsis/.test(chipCss))
 
@@ -377,6 +390,232 @@ await section('the chip follows a save', () => {
     // Leave the module-level bus as the next section expects to find it.
     bus.publish(offStatus)
   })
+})
+
+await section('the composer chip is an enable switch', () => {
+  // The chip used to be a read-only sentence that told the user to go to Settings. It is
+  // now the same switch as the settings page one: a native button exposing switch
+  // semantics, whose visible state is settings.enabled (not policy.active: enabled with a
+  // Direct source is still an enabled switch).
+  const chip = registrations.filter((entry) => entry.kind === 'slot').find((entry) => entry.options?.name === 'conversation.input.left')
+  const locale = registrations.find((entry) => entry.kind === 'locale')
+  const t = (key, params = {}) => String(locale.dicts.zh[key] ?? key).replace(/\{(\w+)\}/g, (match, name) => params[name] ?? match)
+  const { settingsOf } = client.proxyUi
+  const base = settingsOf({ mode: 'custom', proxy: '127.0.0.1:7890' })
+  const textOf = (node) => node?.children?.find((child) => child?.props?.className === 'npdpx-chipText')?.children?.[0]
+
+  client.routeState.publish({ settings: { ...base, enabled: true }, policy: { active: true, source: 'custom' } })
+  let tree = chip.component({ t })
+  check('the chip is a native button', tree?.type === 'button' && tree?.props?.type === 'button', String(tree?.type))
+  check('the chip exposes switch semantics', tree?.props?.role === 'switch' && tree?.props?.['aria-checked'] === true)
+  check('the chip marks the on state and that top-class routing is in force',
+    tree?.props?.['data-on'] === 'true' && tree?.props?.['data-active'] === 'true')
+  check('the on label still reads 代理已启用', textOf(tree) === locale.dicts.zh['chip.on'], String(textOf(tree)))
+  const detailNode = tree?.children?.find((child) => child?.props?.id === 'npdpx-chip-detail')
+  check('the chip exposes its detail to assistive tech, not only to hovering',
+    tree?.props?.['aria-describedby'] === 'npdpx-chip-detail' && detailNode?.props?.hidden === true
+      && typeof detailNode?.children?.[0] === 'string' && detailNode.children[0].length > 0)
+  check('the on tooltip names the source and the toggle cost',
+    String(tree?.props?.title).includes('自定义') && String(tree?.props?.title).includes('点击停用') && String(tree?.props?.title).includes('缓存'))
+  check('the chip is wired to a click handler', typeof tree?.props?.onClick === 'function')
+
+  client.routeState.publish({ settings: { ...base, enabled: false }, policy: { active: false, source: 'off' } })
+  tree = chip.component({ t })
+  check('the chip reports off via aria-checked after the switch turns off', tree?.props?.['aria-checked'] === false)
+  check('the off label reads 代理未启用', textOf(tree) === locale.dicts.zh['chip.off'], String(textOf(tree)))
+  check('the off tooltip tells the user to click to enable', String(tree?.props?.title).includes('点击启用'))
+
+  // Enabled but not routed: the switch is still ON, so the chip must not read "未启用".
+  client.routeState.publish({ settings: { ...base, enabled: true, mode: 'direct' }, policy: { active: false, source: 'direct' } })
+  tree = chip.component({ t })
+  check('enabled with a Direct source names its limit instead of claiming a routed proxy',
+    tree?.props?.['aria-checked'] === true && textOf(tree) === locale.dicts.zh['chip.onDirect'], String(textOf(tree)))
+  check('the Direct state is not painted as a successful route', tree?.props?.['data-active'] === 'false')
+  check('the Direct hint explains the enabled-but-direct state and its cost',
+    String(tree?.props?.title).includes('直连') && String(tree?.props?.title).includes('点击停用')
+      && String(tree?.props?.title).includes('缓存'))
+
+  client.routeState.publish({ settings: { ...base, enabled: true, mode: 'auto', proxy: '' }, policy: { active: false, source: 'none' } })
+  tree = chip.component({ t })
+  check('enabled without a usable source stays on and says so',
+    tree?.props?.['aria-checked'] === true && textOf(tree) === locale.dicts.zh['chip.onNone']
+      && String(tree?.props?.title).includes('没有可用的代理来源'))
+  check('the no-source hint carries the cache cost too', String(tree?.props?.title).includes('缓存'))
+
+  // Leave a clean off state for the following sections.
+  client.routeState.publish({ settings: { ...base, enabled: false }, policy: { active: false, source: 'off' } })
+})
+
+await section('a chip click commits the same enable switch', async () => {
+  const { createProxyToggle, settingsOf } = client.proxyUi
+  const base = settingsOf({ mode: 'custom', proxy: '127.0.0.1:7890' })
+  /** A bus with the same contract as routeState, isolated per test. */
+  const makeBus = (initial) => {
+    let value = initial
+    let revision = 0
+    const listeners = new Set()
+    return {
+      get: () => value,
+      getRevision: () => revision,
+      publish(status, startedAt) {
+        if (startedAt !== undefined && startedAt !== revision) return false
+        value = status
+        revision++
+        for (const listener of listeners) listener(status)
+        return true
+      },
+      subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+    }
+  }
+
+  const calls = []
+  const off = { settings: { ...base, enabled: false }, policy: { active: false, source: 'off' } }
+  const bus = makeBus(off)
+  const toggle = createProxyToggle({
+    bus,
+    request: async (endpoint, payload) => {
+      calls.push({ endpoint, payload })
+      if (endpoint !== 'save') throw new Error(`unexpected ${endpoint}`)
+      const next = { ...base, enabled: payload?.settings?.enabled === true }
+      return { ok: true, value: { settings: next, policy: { active: next.enabled, source: next.enabled ? 'custom' : 'off' } } }
+    },
+  })
+  const seen = []
+  toggle.subscribe((snapshot) => seen.push(snapshot))
+  const ok = await toggle.toggle()
+  check('the chip click commits through the ordinary save endpoint', ok === true && calls.length === 1 && calls[0].endpoint === 'save')
+  check('the save flips enabled and keeps every other field',
+    calls[0].payload.settings.enabled === true && calls[0].payload.settings.proxy === base.proxy && calls[0].payload.settings.mode === base.mode)
+  check('the chip toggle sends no password', !('secret' in calls[0].payload))
+  check('the shared route state becomes enabled', bus.get().settings.enabled === true && bus.get().policy.active === true)
+  check('the toggle is busy while the save is in flight',
+    seen.some((snapshot) => snapshot.pending === true) && toggle.getSnapshot().pending === false)
+  const offAgain = await toggle.toggle()
+  check('a second click turns it off again', offAgain === true && bus.get().settings.enabled === false)
+  check('the second save carries enabled=false', calls.length === 2 && calls[1].payload.settings.enabled === false)
+
+  // A refusal must leave the switch where it was, keep the reason for the chip, and be
+  // clearable by any newer status.
+  const failToggle = createProxyToggle({
+    bus,
+    request: async () => ({ ok: false, error: { message: 'the proxy could not be installed' } }),
+  })
+  const beforeFailure = bus.get()
+  const failedOk = await failToggle.toggle()
+  check('a refused save reports failure', failedOk === false)
+  check('the refusal is kept as the chip error', String(failToggle.getSnapshot().error).includes('could not be installed'), failToggle.getSnapshot().error)
+  check('a refused save does not move the switch', bus.get() === beforeFailure)
+  check('the chip is idle after the refusal', failToggle.getSnapshot().pending === false)
+  bus.publish({ ...beforeFailure })
+  check('a newer status clears the old error', failToggle.getSnapshot().error === null)
+
+  // A second click while the first request is still out must not queue another save.
+  let release
+  let sendCount = 0
+  const slow = createProxyToggle({
+    bus,
+    request: () => {
+      sendCount++
+      return new Promise((resolve) => {
+        release = () => resolve({ ok: true, value: { settings: { ...base, enabled: true }, policy: { active: true, source: 'custom' } } })
+      })
+    },
+  })
+  const first = slow.toggle()
+  const second = await slow.toggle()
+  check('a click while a toggle is in flight is ignored', second === false && sendCount === 1)
+  check('the chip is busy while the save is in flight', slow.getSnapshot().pending === true)
+  release()
+  const firstOk = await first
+  check('the pending click resolves once the Host replies', firstOk === true && slow.getSnapshot().pending === false)
+  check('the switch follows the reply', bus.get().settings.enabled === true)
+})
+
+await section('the settings page switch follows the chip', async () => {
+  const { createSettingsModel, settingsOf } = client.proxyUi
+  const applied = settingsOf({ enabled: false, mode: 'custom', proxy: '127.0.0.1:7890' })
+  const model = createSettingsModel({
+    request: async (endpoint) => {
+      if (endpoint !== 'status') throw new Error(`unexpected ${endpoint}`)
+      return { ok: true, value: { settings: applied, policy: { active: false, source: 'off' } } }
+    },
+    credentials: { describe: async () => ({}) },
+  })
+  await model.start()
+  check('the form starts with its switch off', model.getSnapshot().draft.enabled === false)
+  client.routeState.publish({ settings: { ...applied, enabled: true }, policy: { active: true, source: 'custom' } })
+  check('the settings switch takes the chip state',
+    model.getSnapshot().draft.enabled === true && model.getSnapshot().status.settings.enabled === true)
+
+  // An unsaved edit to another field belongs to the user; only enabled follows the chip.
+  model.patch('proxy', '127.0.0.1:9999')
+  client.routeState.publish({ settings: { ...applied, enabled: false }, policy: { active: false, source: 'off' } })
+  check('an unsaved draft survives a chip toggle', model.getSnapshot().draft.proxy === '127.0.0.1:9999')
+  check('its enabled copy still follows the switch', model.getSnapshot().draft.enabled === false)
+  model.stop()
+
+  // A status read that started before a chip toggle must not undo it.
+  let releaseRead
+  const slowModel = createSettingsModel({
+    request: (endpoint) => {
+      if (endpoint !== 'status') throw new Error(`unexpected ${endpoint}`)
+      return new Promise((resolve) => { releaseRead = resolve })
+    },
+    credentials: { describe: async () => ({}) },
+  })
+  const starting = slowModel.start()
+  const newer = { settings: { ...applied, enabled: true }, policy: { active: true, source: 'custom' } }
+  client.routeState.publish(newer)
+  releaseRead({ ok: true, value: { settings: applied, policy: { active: false, source: 'off' } } })
+  await starting
+  check('a late read cannot undo the chip toggle',
+    slowModel.getSnapshot().status.settings.enabled === true && slowModel.getSnapshot().draft.enabled === true,
+    JSON.stringify(slowModel.getSnapshot().status?.settings))
+  slowModel.stop()
+  const stopped = slowModel.getSnapshot()
+  client.routeState.publish({ settings: { ...applied, enabled: false }, policy: { active: false, source: 'off' } })
+  check('a stopped form stops listening to the chip', slowModel.getSnapshot() === stopped)
+})
+
+await section('a chip toggle has no visible intermediate state', async () => {
+  // Clicking must not draw a one-frame "正在启用 / 停用…" label or pulse the dot: the old
+  // state stays painted until the Host reply lands, then the label switches exactly once.
+  const chip = registrations.filter((entry) => entry.kind === 'slot').find((entry) => entry.options?.name === 'conversation.input.left')
+  const locale = registrations.find((entry) => entry.kind === 'locale')
+  const t = (key, params = {}) => String(locale.dicts.zh[key] ?? key).replace(/\{(\w+)\}/g, (match, name) => params[name] ?? match)
+  const { settingsOf } = client.proxyUi
+  const base = settingsOf({ enabled: false, mode: 'custom', proxy: '127.0.0.1:7890' })
+  const offStatus = { settings: { ...base, enabled: false }, policy: { active: false, source: 'off' } }
+  const textOf = (node) => node?.children?.find((child) => child?.props?.className === 'npdpx-chipText')?.children?.[0]
+  client.routeState.publish(offStatus)
+  const before = chip.component({ t })
+  check('the chip starts by showing the current off state', textOf(before) === locale.dicts.zh['chip.off'])
+  check('the switching copy is gone from the dictionary',
+    locale.dicts.zh['chip.enabling'] === undefined && locale.dicts.zh['chip.disabling'] === undefined)
+
+  const originalFetch = globalThis.fetch
+  let release
+  globalThis.fetch = () => new Promise((resolve) => { release = resolve })
+  try {
+    const pending = client.chipToggle.toggle()
+    check('the toggle is pending while the Host has not replied', client.chipToggle.getSnapshot().pending === true)
+    const during = chip.component({ t })
+    check('the label still shows the old state while pending',
+      textOf(during) === locale.dicts.zh['chip.off'], String(textOf(during)))
+    check('no busy marker or switching chrome appears in the pending render',
+      during?.props?.['aria-busy'] === undefined && during?.props?.['aria-disabled'] === undefined)
+    check('the pending label is byte-identical to the resting off label', textOf(during) === textOf(before))
+    release({ ok: true, json: async () => ({ ok: true, value: { settings: { ...base, enabled: true }, policy: { active: true, source: 'custom' } } }) })
+    const settled = await pending
+    check('the reply settles the toggle', settled === true && client.chipToggle.getSnapshot().pending === false)
+    const after = chip.component({ t })
+    check('the label goes straight from off to on', textOf(after) === locale.dicts.zh['chip.on'], String(textOf(after)))
+    check('the final state carries no busy marker',
+      after?.props?.['aria-busy'] === undefined && after?.props?.['aria-disabled'] === undefined)
+  } finally {
+    globalThis.fetch = originalFetch
+    client.routeState.publish(offStatus)
+  }
 })
 
 await section('form model', () => {

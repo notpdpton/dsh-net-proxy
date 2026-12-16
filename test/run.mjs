@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const scripts = ['verify-host.mjs', 'verify-route.mjs', 'verify-client.mjs', 'verify-package.mjs']
+const scripts = ['verify-host.mjs', 'verify-relay.mjs', 'verify-route.mjs', 'verify-client.mjs', 'verify-package.mjs']
 
 /**
  * Run one verifier and resolve with its exit status.

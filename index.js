@@ -469,6 +469,56 @@ export function resolvePolicy(settings, sources) {
 // ------------------------------------------------------------- child relay
 
 /**
+ * The set of sockets one relay is currently serving.
+ *
+ * It has to be kept by hand. Node stops tracking a socket in its own connection list
+ * as soon as it hands that socket to a `connect` listener, so neither
+ * `closeIdleConnections()` nor `closeAllConnections()` can reach a forwarded tunnel —
+ * which is exactly the connection that keeps a relay alive forever.
+ */
+const RELAY_SOCKETS = Symbol('dsh-net-proxy.relay-sockets')
+
+/**
+ * Shut a relay down and WAIT until it has actually stopped listening.
+ *
+ * `server.close()` stops accepting new connections but does not touch the ones it
+ * already has, and its callback only runs once every last one of them is gone. A
+ * forwarded CONNECT tunnel can be idle for as long as the child that opened it
+ * lives, so awaiting `close` alone waits forever: changing a setting would hang the
+ * save route until the browser gave up on it, and the relay would keep listening on
+ * a port the environment no longer names.
+ *
+ * Tearing those connections down here is correct rather than harsh: the relay is
+ * being replaced, so every tunnel through it is already dead — the upstream it
+ * points at may be a different proxy entirely by the time the caller returns.
+ *
+ * @param server - the relay to stop.
+ */
+export async function closeRelay(server) {
+  await new Promise((resolve) => {
+    try {
+      server.close(() => resolve(undefined))
+      // Node 18.2+; destroys idle keep-alive connections so `close` can complete.
+      if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections()
+      // Still-open tunnels and in-flight forwarded requests are not idle, so the close
+      // callback above cannot fire while they exist. Nothing is left to serve them.
+      if (typeof server.closeAllConnections === 'function') server.closeAllConnections()
+      // `closeAllConnections` cannot see a CONNECT-tunnelled socket: Node untracked it
+      // when it handed it to the `connect` listener. Those are the ones that actually
+      // hang this call, so the relay's own book is drained last.
+      const served = server[RELAY_SOCKETS]
+      if (served !== undefined) {
+        for (const socket of served) socket.destroy()
+        served.clear()
+      }
+    } catch {
+      // A relay that is already stopped has nothing to release.
+      resolve(undefined)
+    }
+  })
+}
+
+/**
  * A loopback proxy that forwards everything to one upstream proxy.
  *
  * WHY THIS EXISTS. `setGlobalProxyFromEnv` reaches this process only. A command the
@@ -502,7 +552,29 @@ export function createChildRelay(upstream) {
     ).toString('base64')
   const upstreamHeaders = () => (authorization === null ? {} : { 'proxy-authorization': authorization })
 
+  /**
+   * Every client socket this relay is currently serving, including tunnelled ones.
+   *
+   * Registered on the server under {@link RELAY_SOCKETS} so {@link closeRelay} can
+   * drain it: Node's own connection tracking does not include sockets it has handed
+   * to a `connect` listener.
+   */
+  const served = new Set()
+
+  /**
+   * Track one client socket for the relay's lifetime.
+   *
+   * @param socket - the socket the server handed over.
+   * @returns the socket, for chaining.
+   */
+  const track = (socket) => {
+    served.add(socket)
+    socket.on('close', () => served.delete(socket))
+    return socket
+  }
+
   const server = http.createServer((request, response) => {
+    track(request.socket)
     let destination
     try {
       destination = new URL(request.url)
@@ -533,6 +605,32 @@ export function createChildRelay(upstream) {
   })
 
   server.on('connect', (request, socket, head) => {
+    // THE GUARD GOES ON FIRST, BEFORE ANYTHING CAN AWAIT.
+    //
+    // Node's HTTP server detaches its own `socketOnError` listener from a socket
+    // immediately before emitting `connect`, handing the socket over with no error
+    // listener at all. An `error` with no listener on an EventEmitter is an
+    // uncaughtException, which terminates the process — so a client that resets
+    // during the upstream handshake (a Ctrl-C'd `curl`, a tool that hit its own
+    // timeout) would take the whole Host down with it. That window is exactly the
+    // window this handler spends waiting for the upstream to answer, so the listener
+    // cannot be installed later, as it used to be, only on the success path.
+    let upstreamSocket
+    const closeTunnel = () => {
+      socket.destroy()
+      if (upstreamSocket !== undefined) upstreamSocket.destroy()
+    }
+    // Tracked BEFORE the guard and before any await: a tunnel that outlives a setting
+    // change must be visible to `closeRelay`, and this is the socket Node itself
+    // stopped tracking the moment it emitted `connect`.
+    track(socket)
+    socket.on('error', closeTunnel)
+    // A client that goes away leaves nothing to forward to; without this the upstream
+    // socket would stay open until the upstream itself noticed.
+    socket.on('close', () => {
+      if (upstreamSocket !== undefined) upstreamSocket.destroy()
+    })
+
     const forwarded = http.request({
       host,
       port,
@@ -540,23 +638,34 @@ export function createChildRelay(upstream) {
       path: request.url,
       headers: { host: request.url, ...upstreamHeaders() },
     })
-    forwarded.on('connect', (answer, upstreamSocket) => {
+    forwarded.on('connect', (answer, tunnel) => {
+      upstreamSocket = tunnel
+      tunnel.on('error', closeTunnel)
       if (answer.statusCode !== 200) {
-        socket.end('HTTP/1.1 ' + String(answer.statusCode ?? 502) + ' upstream refused\r\n\r\n')
+        // A refused tunnel is never read by anyone. Releasing it HERE is what keeps
+        // the upstream's own RST from becoming an uncaught exception: the socket was
+        // previously dropped on the floor, unlistened and undestroyed.
+        tunnel.destroy()
+        if (!socket.destroyed) {
+          socket.end('HTTP/1.1 ' + String(answer.statusCode ?? 502) + ' upstream refused\r\n\r\n')
+        }
         return
       }
       socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-      if (head !== undefined && head.length > 0) upstreamSocket.write(head)
-      upstreamSocket.pipe(socket)
-      socket.pipe(upstreamSocket)
-      upstreamSocket.on('error', () => socket.destroy())
-      socket.on('error', () => upstreamSocket.destroy())
+      if (head !== undefined && head.length > 0) tunnel.write(head)
+      tunnel.pipe(socket)
+      socket.pipe(tunnel)
     })
     forwarded.on('error', (error) => {
-      socket.end('HTTP/1.1 502 upstream: ' + error.message + '\r\n\r\n')
+      if (!socket.destroyed) socket.end('HTTP/1.1 502 upstream: ' + error.message + '\r\n\r\n')
     })
     forwarded.end()
   })
+
+  // Publish the book so {@link closeRelay} can drain it. Node's own connection list
+  // excludes every socket a `connect` listener was given, so the tunnels — the only
+  // connections that can hold a close open indefinitely — would otherwise be invisible.
+  server[RELAY_SOCKETS] = served
 
   return server
 }
@@ -576,13 +685,7 @@ export function createChildRelay(upstream) {
 export async function syncChildRelay(server, upstream) {
   // Stop first: the upstream may have changed, and a relay cannot be re-pointed.
   if (server !== undefined) {
-    await new Promise((resolve) => {
-      try {
-        server.close(() => resolve(undefined))
-      } catch {
-        resolve(undefined)
-      }
-    })
+    await closeRelay(server)
   }
   if (upstream === undefined) return { server: undefined, env: undefined }
 
@@ -1678,9 +1781,26 @@ export function apply(ctx) {
 
   // Unloading the component must hand routing back to whatever was there before:
   // the launcher's own policy, or a bare direct connection.
+  //
+  // The CHILD route is part of that hand-back, not an afterthought. A relay left
+  // listening would keep serving a proxy the component no longer manages, and the
+  // `http_proxy` it wrote into `process.env` would keep pointing at it — so a child
+  // spawned after the unload would reach a port nobody owns any more. Both are
+  // released here, in the reverse order of how they were acquired.
   ctx.effect(() => () => {
     const dispose = state.dispose
     state.dispose = undefined
+    const releaseChildren = state.childEnvironmentDispose
+    state.childEnvironmentDispose = undefined
+    const relay = state.childRelay
+    state.childRelay = undefined
+    state.childProxyPort = undefined
+    if (typeof releaseChildren === 'function') releaseChildren()
+    if (relay !== undefined) {
+      // Not awaited: waiting on a socket teardown would hold the unload open.
+      // `closeRelay` forces its own connections down, so this settles promptly.
+      closeRelay(relay).catch(() => {})
+    }
     return typeof dispose === 'function' ? dispose() : undefined
   }, 'net-proxy: release routing')
 }

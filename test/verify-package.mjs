@@ -211,4 +211,26 @@ await section('no identifiers from anywhere else', async () => {
   check('the repository carries a license', files.includes('LICENSE'))
 })
 
+await section('readme documents the session injection', async () => {
+  // The prompt section is easy to miss and impossible to observe from the settings page, so
+  // the README is the only place a user can learn the model was told about the proxy. Pin
+  // the documented identifiers to the code: a renamed section or reordered registration
+  // would leave the README describing something that no longer exists.
+  const readme = await read('README.md')
+  const host = await import(new URL('../index.js', import.meta.url).href)
+  check('the README has a session-injection section', readme.includes('## 会话注入'))
+  check('it names the real section id', readme.includes('net-proxy:routing'))
+  check('it states the registration order', /order 480/.test(readme), 'order not documented')
+  check('the host really registers that section', /name:\s*'net-proxy:routing'/.test(await read('index.js')))
+  check('the host really uses that order', /order:\s*480/.test(await read('index.js')))
+  // The two design constraints are the reason the text looks the way it does; losing either
+  // from the README would make the "no address in the prompt" rule look arbitrary.
+  check('it explains the cache constraint', /缓存/.test(readme))
+  check('it explains that off means no section', /关闭时不注册|关闭时整段消失/.test(readme))
+  // The rendered text must not name an address — the whole point of the constraint above.
+  const rendered = host.renderProxyPrompt({ policy: { active: true, source: 'custom' } })
+  check('the injected text names no address', typeof rendered === 'string' && !/https?:\/\/\d/.test(rendered), String(rendered).slice(0, 80))
+  check('switched off injects nothing', host.renderProxyPrompt({ policy: { active: false, source: 'off' } }) === undefined)
+})
+
 finish('the package')

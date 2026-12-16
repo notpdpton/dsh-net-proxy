@@ -13,10 +13,12 @@
  * replace an unsaved draft. The model is also the offline regression-test seam;
  * those tests check state transitions, not the visual appearance of the live UI.
  *
- * A second, read-only surface rides the composer tool row: a chip that states whether
- * outbound traffic is currently routed. It shares that row with the permission control,
- * so the two facts a conversation is governed by — what the session may do, and whether
- * requests leave through a proxy — are read on one line.
+ * A second surface rides the composer tool row: a chip that states whether outbound
+ * traffic is currently routed and is itself the enable switch. Clicking it commits the
+ * same `enabled` field the settings page owns, so both surfaces move together. It shares
+ * that row with the permission control, so the two facts a conversation is governed by —
+ * what the session may do, and whether requests leave through a proxy — are read on one
+ * line.
  *
  * The existing same-origin HTTP endpoint and credential-store namespace remain
  * unchanged. Passwords are sent only to the credential store, never as settings,
@@ -41,7 +43,7 @@ window.__ModuleLoader__.load({
      * page.
      */
     const PACKAGE_ID = '@notpdpton/dsh-net-proxy'
-    const PACKAGE_VERSION = '0.1.0'
+    const PACKAGE_VERSION = '0.2.0'
     const ROUTE_PATH = '/net-proxy/state'
     const PASSWORD_REF = 'DSH_NET_PROXY_PASSWORD'
     const DEFAULTS = {
@@ -244,6 +246,60 @@ window.__ModuleLoader__.load({
     })()
 
     /**
+     * The composer chip's toggle controller.
+     *
+     * The settings form owns a draft and a switch; the chip has neither. It reads the last
+     * applied status from the shared route state and commits the one field its whole job is
+     * about: `settings.enabled`. Every other field travels unchanged, so a click never
+     * rewrites a configuration the user did not touch.
+     *
+     * The request is in flight at most once at a time. While it is, further clicks are
+     * ignored and the visible state is left untouched — no "switching…" frame is drawn;
+     * the label changes only when the reply lands. On failure the controller keeps the
+     * error so the chip can say so and offer the retry a second click already is.
+     *
+     * @param request - the same Host transport the settings model uses.
+     * @param bus - the shared route state; injectable for deterministic tests.
+     */
+    function createProxyToggle({ request = callHost, bus = routeState } = {}) {
+      let state = { pending: false, error: null }
+      const listeners = new Set()
+      const set = (patch) => {
+        state = { ...state, ...patch }
+        for (const listener of listeners) listener(state)
+      }
+      // A status published by any surface is newer information; a previous failure is no
+      // longer the whole story, so clear it instead of leaving "toggle failed" on screen.
+      bus.subscribe(() => { if (state.error !== null) set({ error: null }) })
+      return {
+        getSnapshot: () => state,
+        subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+        async toggle() {
+          if (state.pending) return false
+          const status = bus.get()
+          if (status === undefined) return false
+          const settings = settingsOf(status.settings)
+          const next = settings.enabled !== true
+          set({ pending: true, error: null })
+          try {
+            // A save reply is authoritative at reply time (it was produced by the write
+            // this request asked for), so do not guard it with a revision observed before
+            // the request: a concurrent read finishing first must not discard the write.
+            const reply = await request('save', { settings: { ...settings, enabled: next } })
+            const saved = statusValue(reply)
+            bus.publish(saved)
+            set({ pending: false, error: null })
+            return true
+          } catch (error) {
+            set({ pending: false, error: safeText(error?.message ?? error) })
+            return false
+          }
+        },
+      }
+    }
+    const chipToggle = createProxyToggle()
+
+    /**
      * Observable form model. No DOM, timers, storage or routing changes of its own.
      * Request and credential functions are injectable for deterministic tests.
      *
@@ -269,6 +325,7 @@ window.__ModuleLoader__.load({
       let credentialSequence = 0
       const listeners = new Set()
       const controllers = new Set()
+      let stopShared = undefined
       const publish = (patch) => {
         state = { ...state, ...patch }
         // Every status this model receives is also the chip's status: the two surfaces
@@ -296,6 +353,27 @@ window.__ModuleLoader__.load({
       const alignEnabled = (draft, status) => (
         draft === undefined ? draft : { ...draft, enabled: status?.settings?.enabled === true }
       )
+      /**
+       * Adopt a status another surface published (the composer chip enables or disables the
+       * same switch without owning this form's draft).
+       *
+       * Only an idle, loaded form can take it: a commit in flight owns the next state it
+       * will publish, and the initial load is settled by `refresh` below. A draft the user
+       * has edited is kept — only its `enabled` copy moves with the switch — while a clean
+       * draft simply becomes the newly applied settings. This updates local state without
+       * echoing back onto the shared bus, so there is one publication per change.
+       */
+      function adoptSharedStatus(status) {
+        if (!active || status === state.status) return
+        if (state.phase !== 'ready' || state.operation !== null) return
+        const keepDraft = hasChanges(state)
+        state = {
+          ...state,
+          status,
+          draft: keepDraft ? alignEnabled(state.draft, status) : { ...status.settings },
+        }
+        for (const listener of listeners) listener(state)
+      }
       async function send(endpoint, payload) {
         const controller = new AbortController()
         controllers.add(controller)
@@ -327,9 +405,22 @@ window.__ModuleLoader__.load({
         const sequence = ++readSequence
         const initial = state.status === undefined
         publish(initial ? { phase: 'loading', notice: null } : { operation: 'refreshing' })
+        // Remember the revision this read starts from. A chip toggle or another read may
+        // publish while this request is in flight; that newer answer must win.
+        const startedAt = routeState.getRevision()
         try {
           const status = statusValue(await send('status', {}))
           if (!current(token) || sequence !== readSequence) return false
+          if (routeState.getRevision() !== startedAt && routeState.get() !== undefined) {
+            const latest = routeState.get()
+            const keepDraft = hasChanges(state)
+            publish({
+              phase: 'ready', status: latest,
+              draft: keepDraft ? alignEnabled(state.draft, latest) : { ...latest.settings },
+              operation: null, notice: null,
+            })
+            return true
+          }
           const keepDraft = hasChanges(state)
           publish({
             phase: 'ready', status,
@@ -364,9 +455,13 @@ window.__ModuleLoader__.load({
        */
       async function resyncAfterSave(token) {
         if (!current(token)) return
+        const startedAt = routeState.getRevision()
         try {
           const status = statusValue(await send('status', {}))
           if (!current(token)) return
+          // A newer publication landed while this follow-up read was in flight: it is
+          // closer to the truth than a read that started before it, so keep it.
+          if (routeState.getRevision() !== startedAt) return
           // A draft edited during the round trip is the user's, not ours: only adopt
           // the fresh status when there is nothing unsaved to protect.
           const keepDraft = hasChanges(state)
@@ -381,11 +476,13 @@ window.__ModuleLoader__.load({
         async start() {
           active = true
           generation++
+          if (stopShared === undefined) stopShared = routeState.subscribe(adoptSharedStatus)
           await Promise.all([refresh(), readCredential()])
         },
         stop() {
           active = false
           generation++
+          if (stopShared !== undefined) { stopShared(); stopShared = undefined }
           for (const controller of controllers) controller.abort()
           controllers.clear()
           state = { ...state, secret: '', operation: null }
@@ -862,8 +959,13 @@ window.__ModuleLoader__.load({
         'auth.pending': '凭据库已更新，代理配置尚未应用；请点击“保存并应用”。',
         'auth.partial': '密码已写入凭据库，但代理配置未应用成功。请重试保存。',
         'chip.on': '代理已启用', 'chip.off': '代理未启用',
-        'chip.onHint': '当前出站流量经代理转发（来源：{source}）。',
-        'chip.offHint': '当前直连，未经代理。在「设置 → 网络代理」中开启。',
+        'chip.onDirect': '代理已启用 · 直连', 'chip.onNone': '代理已启用 · 无可用来源',
+        'chip.onHint': '当前出站流量经代理转发（来源：{source}）。点击停用；切换会使本对话的上下文缓存失效一次。',
+        'chip.offHint': '当前直连，未经代理。点击启用；切换会使本对话的上下文缓存失效一次。',
+        'chip.directHint': '代理开关已打开，但代理来源为「直连」，流量不会走代理。点击停用；切换会使本对话的上下文缓存失效一次。',
+        'chip.noneHint': '代理开关已打开，但没有可用的代理来源，当前仍直连。点击停用；切换会使本对话的上下文缓存失效一次。',
+        'chip.failed': '切换失败，点击重试',
+        'chip.failedHint': '切换代理失败：{detail}。点击重试。',
         'cache.title': '关于上下文缓存',
         'cache.body': '开关代理会改变发给模型的提示词开头，因此切换开关后，当前对话的上下文缓存会失效一次，下一轮按未命中计费。开着不动不会再触发。',
         'advanced.title': '高级设置', 'advanced.summary': '绕过地址 · 测试目标',
@@ -940,8 +1042,13 @@ window.__ModuleLoader__.load({
         'auth.pending': 'The credential store changed, but routing has not been reapplied. Use Save & apply.',
         'auth.partial': 'The password was stored, but the proxy settings could not be applied. Retry saving.',
         'chip.on': 'Proxy on', 'chip.off': 'Proxy off',
-        'chip.onHint': 'Outbound traffic is being routed through the proxy (source: {source}).',
-        'chip.offHint': 'Connecting directly. Turn it on in Settings → Network proxy.',
+        'chip.onDirect': 'Proxy on · Direct', 'chip.onNone': 'Proxy on · No source',
+        'chip.onHint': 'Outbound traffic is being routed through the proxy (source: {source}). Click to disable; toggling invalidates the context cache for this conversation once.',
+        'chip.offHint': 'Connecting directly. Click to enable; toggling invalidates the context cache for this conversation once.',
+        'chip.directHint': 'The proxy switch is on, but the source is Direct, so traffic does not go through a proxy. Click to disable; toggling invalidates the context cache for this conversation once.',
+        'chip.noneHint': 'The proxy switch is on, but no proxy source is usable, so traffic still connects directly. Click to disable; toggling invalidates the context cache for this conversation once.',
+        'chip.failed': 'Toggle failed — click to retry',
+        'chip.failedHint': 'Could not switch the proxy: {detail}. Click to try again.',
         'cache.title': 'About context caching',
         'cache.body': 'Switching the proxy changes the start of the prompt sent to the model, so each toggle invalidates the context cache for the current conversation once — the next turn is billed as a cache miss. Leaving it on costs nothing.',
         'advanced.title': 'Advanced settings', 'advanced.summary': 'Bypass · Test target',
@@ -1569,13 +1676,24 @@ window.__ModuleLoader__.load({
     const CHIP_CSS = `/* ---- composer chip ------------------------------------------------------ */
 /* The chip shares the composer tool row with the permission select, so it borrows that
    row's metrics rather than the settings page's: 28px tall, a 13px/20px label, the small
-   radius, and a transparent surface. It is a statement, not a control — no pointer
-   cursor, no hover fill, no focus ring — because the switch lives on the settings page
-   and toggling routing mid-conversation by accident costs a cache miss. */
-.npdpx-chip { box-sizing: border-box; display: inline-flex; align-items: center; gap: 5px; height: 28px; max-width: 160px; min-width: 0; padding: 0; border-radius: var(--dsw-radius-sm); font-size: 13px; font-weight: 500; line-height: 20px; color: var(--dsw-alias-label-tertiary); white-space: nowrap; cursor: default; user-select: none; }
-.npdpx-chip[data-on="true"] { color: var(--dsw-alias-label-secondary); }
+   radius, and a transparent surface. It is the same enable switch as the one on the
+   settings page: a button with the row's own hover fill and focus ring. The 6px inline
+   padding is the hit area around the label, not a gap. */
+/* Secondary is the lightest label ink that keeps this 13px control above AA contrast on both themes (tertiary is not). */
+.npdpx-chip { box-sizing: border-box; display: inline-flex; align-items: center; gap: 5px; height: 28px; max-width: 160px; min-width: 0; margin: 0; padding: 0 6px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; font-family: inherit; font-size: 13px; font-weight: 500; line-height: 20px; color: var(--dsw-alias-label-secondary); white-space: nowrap; cursor: pointer; user-select: none; }
+.npdpx-chip[data-on="true"] { color: var(--dsw-alias-label-primary); }
+@media (hover: hover) {
+  .npdpx-chip:hover { background: var(--dsw-alias-interactive-bg-hover); }
+}
+.npdpx-chip:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
+/* The error sentence is the longest transient label; let it fit instead of clipping the retry cue. */
+.npdpx-chip[data-error="true"] { max-width: 220px; color: var(--dsw-alias-state-error-primary); }
 .npdpx-chipDot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-label-dimmed); }
-.npdpx-chip[data-on="true"] .npdpx-chipDot { background: var(--dsw-alias-state-success-primary); }
+/* Green only when traffic is actually routed: an enabled switch with a Direct source, or none,
+   is not a success and must not be painted like one. */
+.npdpx-chip[data-on="true"][data-active="true"] .npdpx-chipDot { background: var(--dsw-alias-state-success-primary); }
+.npdpx-chip[data-on="true"][data-active="false"] .npdpx-chipDot { background: var(--dsw-alias-state-warn-label); }
+.npdpx-chip[data-error="true"] .npdpx-chipDot { background: var(--dsw-alias-state-error-primary); }
 /* The label is the part that may give way. The tool row is shared with controls the user
    actually operates, so a long label clips rather than pushing them; the sentence it lost
    is still in the title. */
@@ -1583,7 +1701,8 @@ window.__ModuleLoader__.load({
 /* The host narrows its own gaps in this row at the same breakpoint, so the chip tightens
    with it instead of being the one element that does not fit. */
 @container (width<=560px) {
-  .npdpx-chip { max-width: 120px; padding: 0 6px; }
+  .npdpx-chip { max-width: 120px; }
+  .npdpx-chip[data-error="true"] { max-width: 200px; }
 }
 `
 
@@ -1615,8 +1734,16 @@ window.__ModuleLoader__.load({
      * facts that govern a conversation — what the session may do, and whether its requests
      * leave through a proxy — are read on one line instead of in two places.
      *
-     * It is deliberately a READ-ONLY indicator. Putting a switch here would make it easy to
-     * toggle routing mid-conversation by accident, and each toggle costs a cache miss.
+     * It is the same enable switch the settings page owns, not a second one: clicking it
+     * commits that switch's `settings.enabled` field and hands the new status back on the
+     * shared route state, so both surfaces move together. A button with role="switch" is
+     * what makes it reachable by keyboard and announced with its state.
+     *
+     * The visible state follows `settings.enabled` (the switch), not `policy.active`:
+     * enabled with a Direct source (or no usable source) is still an enabled switch, and
+     * a chip that called it off would flip the switch in the wrong direction. The source
+     * still rides in the tooltip. A click costs one context-cache miss, which the
+     * tooltip says before the click.
      *
      * @param props - `t` from the registration's locale namespace.
      * @returns the chip, or null while the state is unknown.
@@ -1624,28 +1751,52 @@ window.__ModuleLoader__.load({
     function ProxyChip(props) {
       const t = typeof props?.t === 'function' ? props.t : fallbackT
       const state = useNetProxyState()
+      const [toggle, setToggle] = useState(chipToggle.getSnapshot)
+      useEffect(() => chipToggle.subscribe(setToggle), [])
       if (state === null || state.phase !== 'ready') return null
-      const policy = state.status?.policy
-      const on = policy?.active === true
-      const source = typeof policy?.source === 'string' ? policy.source : ''
-      const label = on ? t('chip.on') : t('chip.off')
-      const detail = on
-        ? t('chip.onHint', { source: t('mode.' + source) })
-        : t('chip.offHint')
-      return h('span', {
+      const policy = state.status?.policy ?? {}
+      const on = state.status?.settings?.enabled === true
+      const active = policy.active === true
+      const source = typeof policy.source === 'string' ? policy.source : ''
+      // `pending` only gates the click handler. It must never reach the visible surface:
+      // a one-frame "switching…" label is a layout jump and reads as a flash. The old
+      // state stays on screen until the Host reply arrives, then the label switches once.
+      const pending = toggle.pending === true
+      const failed = typeof toggle.error === 'string' && toggle.error !== ''
+      // Never let an enabled switch with no working route read as a green success: the
+      // label names the limiting state (Direct / no usable source) and the dot turns amber.
+      const label = failed ? t('chip.failed')
+        : !on ? t('chip.off')
+          : active ? t('chip.on')
+            : source === 'direct' ? t('chip.onDirect') : t('chip.onNone')
+      const detail = failed ? t('chip.failedHint', { detail: toggle.error })
+        : !on ? t('chip.offHint')
+          : active ? t('chip.onHint', { source: t('mode.' + source) })
+            : source === 'direct' ? t('chip.directHint') : t('chip.noneHint')
+      return h('button', {
+        type: 'button',
         className: 'npdpx-chip',
+        role: 'switch',
+        'aria-checked': on,
+        'aria-describedby': 'npdpx-chip-detail',
         'data-on': on ? 'true' : 'false',
+        'data-active': active ? 'true' : 'false',
+        'data-error': failed ? 'true' : undefined,
         title: detail,
+        onClick: () => { if (!pending) void chipToggle.toggle() },
       },
       h('span', { className: 'npdpx-chipDot', 'aria-hidden': 'true' }),
-      h('span', { className: 'npdpx-chipText' }, label))
+      h('span', { className: 'npdpx-chipText' }, label),
+      // The same sentence as the pointer tooltip, available to a screen reader and to
+      // keyboard focus (a native title is not shown on focus). Hidden visually only.
+      h('span', { id: 'npdpx-chip-detail', hidden: true }, detail))
     }
 
     return {
       // Credentials enhance the form; their absence must never hide basic settings.
       inject: ['slots', 'locale'],
       proxySettings: { MODES, PASSWORD_REF, ROUTE_PATH },
-      proxyUi: { createSettingsModel, settingsOf, sameSettings, hasChanges, validateDraft, safeText, routeCredentials },
+      proxyUi: { createSettingsModel, createProxyToggle, settingsOf, sameSettings, hasChanges, validateDraft, safeText, routeCredentials },
       groupBlock: GroupBlock,
       settingsPage: SettingsPage,
       proxyChip: ProxyChip,
@@ -1653,6 +1804,7 @@ window.__ModuleLoader__.load({
       // The shared routing state, exported so the offline verifier can drive the exact
       // hand-off the fix depends on: a Save on the settings page must reach the chip.
       routeState,
+      chipToggle,
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, LOCALE_DICTS), 'net-proxy: dictionaries')
         // `bind` reads the active locale at call time, so the nav label follows a
@@ -1672,7 +1824,7 @@ window.__ModuleLoader__.load({
         // composer, which mounts whether or not the settings page ever did.
         ctx.effect(() => installChipStyles(), 'net-proxy: chip styles')
         // The composer tool row, directly after the permission select and the plan chip.
-        // Read-only on purpose: see ProxyChip.
+        // It is the same enable switch as the settings page one: see ProxyChip.
         ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
           name: 'conversation.input.left',
           id: SECTION_ID + '-chip',
