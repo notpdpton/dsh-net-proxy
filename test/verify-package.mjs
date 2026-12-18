@@ -218,7 +218,14 @@ await section('readme documents the session injection', async () => {
   // would leave the README describing something that no longer exists.
   const readme = await read('README.md')
   const host = await import(new URL('../index.js', import.meta.url).href)
+  const design = await read('docs/proxy.md')
   check('the README has a session-injection section', readme.includes('## 会话注入'))
+  check('the README names the voice-icon tooltip parity', readme.includes('语音图标同款 DSH Tooltip'))
+  check('the design doc pins the shared Tooltip placement', design.includes('悬停提示和语音图标用同一个组件') && /side: 'top'/.test(design) && /portal: true/.test(design))
+  const clientSource = await read('client.js')
+  check('the README names the single 16px Wifi icon with green-on and neutral-off colors', readme.includes('16px 轮廓 Wifi 图标（开启为绿色，未启用为正常文字色）') && !readme.includes('Wifi／WifiOff'))
+  check('the design doc pins the slash-free Wifi glyph and its semantics', design.includes('IconWifiOutlineMedium') && design.includes('不画斜杠') && design.includes('data-on="true"') && design.includes('正常无色') && !design.includes('IconWifiOffOutlineMedium'))
+  check('the client renders the one shared Wifi glyph instead of the old dot or WifiOff', clientSource.includes('h(IconWifiOutlineMedium, { size: 16 })') && !clientSource.includes('IconWifiOff') && !clientSource.includes('npdpx-chipDot'))
   check('it names the real section id', readme.includes('net-proxy:routing'))
   check('it states the registration order', /order 480/.test(readme), 'order not documented')
   check('the host really registers that section', /name:\s*'net-proxy:routing'/.test(await read('index.js')))
@@ -227,6 +234,23 @@ await section('readme documents the session injection', async () => {
   // from the README would make the "no address in the prompt" rule look arbitrary.
   check('it explains the cache constraint', /缓存/.test(readme))
   check('it explains that off means no section', /关闭时不注册|关闭时整段消失/.test(readme))
+  // The three prompt placements are a user-facing contract: the settings field, both
+  // values, and the cache-safe default must all be documented and implemented.
+  check('the README documents the promptMode setting', readme.includes('promptMode'))
+  check('the README names every prompt mode', ['append', 'system', 'off'].every((value) => new RegExp('`' + value + '`').test(readme)))
+  check('the README documents append as the default', /默认 `append`/.test(readme))
+  const hostSource = await read('index.js')
+  check('the host declares the three prompt modes', /PROMPT_MODES = \['off', 'system', 'append'\]/.test(hostSource))
+  check('the host registers a runtime-context provider for append', /sections\.context\(\{/.test(hostSource))
+  check('the host gates the system section on promptMode', /state\.settings\.promptMode !== 'system'/.test(hostSource))
+  check('the README documents the visible change notice in both injecting modes', readme.includes('`append` 和 `system` 两种模式还有一条') && readme.includes('对话里看得见的小提示') && readme.includes('代理已开启 ·') && readme.includes('保存结果'))
+  check('the README names the system-mode notice and why it does not rely on the DSH row', readme.includes('已切换为系统提示词 · 代理生效中（自定义代理）') && readme.includes('不依赖 DSH 自带的') && readme.includes('「系统提示词更新」折叠行'))
+  check('the design doc explains the native row limitation and the system-mode notice', design.includes('`system` 不依赖 DSH 自带的系统提示词更新行') && design.includes('上游 bug') && design.includes('上下文注入 net-proxy'))
+  check('the host gates visible notices to append and system prompt modes', /NOTICE_PROMPT_MODES = new Set\(\['append', 'system'\]\)/.test(hostSource) && /if \(!NOTICE_PROMPT_MODES\.has\(promptMode\)\) return undefined/.test(hostSource))
+  check('the host supplies a notice-form context message', /source:\s*\{ kind: PROXY_CHANGE_SOURCE, form: 'notice', summary: change\.summary \}/.test(hostSource) && /export const PROXY_CHANGE_SOURCE = 'net-proxy'/.test(hostSource))
+  check('the host writes idle notices through the durable session log', /session\.append\('user\/message'/.test(hostSource))
+  check('the host queues a running conversation through inject at a safe boundary', /agent\.status === 'idle'/.test(hostSource) && /agent\.inject\(message\)/.test(hostSource))
+  check('subagent conversations are excluded from change notices', /header\?\.origin === 'subagent'/.test(hostSource))
   // The rendered text must not name an address — the whole point of the constraint above.
   const rendered = host.renderProxyPrompt({ policy: { active: true, source: 'custom' } })
   check('the injected text names no address', typeof rendered === 'string' && !/https?:\/\/\d/.test(rendered), String(rendered).slice(0, 80))

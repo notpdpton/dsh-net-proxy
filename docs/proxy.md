@@ -262,8 +262,9 @@ Remote 的挂载方式就丢掉整段认证配置。既有路由已经过宿主�
 
 | 区域 | 内容 | 为什么在这 |
 | --- | --- | --- |
-| 上下文缓存 | 一段说明：切换开关会让当前对话的缓存失效一次 | 开在**页面最上面**。它说的是这个开关的代价，所以必须在伸手去拨之前读到；放在表单末尾等于用户已经改完才告诉他 |
-| 启用代理 | 一行开关：控制 DSH 软件自身的网络请求是否走代理 | 本插件唯一的开关；关闭时保留 DSH 原有网络设置 |
+| 上下文缓存 | 一段说明：只有系统提示词方式会改写前缀并使当前对话的缓存失效一次；对话追加只向末尾追加 | 开在**页面最上面**。它说的是这两种方式的代价，所以必须在伸手去拨之前读到；放在表单末尾等于用户已经改完才告诉他 |
+| 启用代理 | 一行开关：控制 DSH 软件自身的网络请求是否走代理 | 本插件唯一的代理路由开关；关闭时保留 DSH 原有网络设置 |
+| 模型提示方式 | 三段式分段控件：不注入 / 系统提示词 / 对话追加，下面跟当前方式的一句说明 | 同一个开关的说明可以放在系统提示词（会改写前缀）或对话末尾（只追加、不破坏缓存），用户必须能选；`promptMode` 属于保存并应用的草稿 |
 | 代理来源 | 28px 分段控件（五个来源）+ 所选来源的一句话说明 | `direct` 与「关闭」是两件不同的事，必须能区分 |
 | 地址 | 自定义/自动来源才出现的地址输入 | 与所选来源无关的输入框不再灰着占位；一个地址同时用于 http 与 https 目标 |
 | 代理认证 | 带标题的一组字段：用户名、密码、清除已存密码 | 标题行左侧带一句「密码只写入凭据库」，右侧标出凭据状态 |
@@ -306,21 +307,90 @@ Remote 的挂载方式就丢掉整段认证配置。既有路由已经过宿主�
 - 行标题 14/22、行描述 12/18；行分隔线用 `border-l2`，最后一行去掉；
 - 焦点用 `--dsw-alias-state-business-primary`（不是品牌色）；输入框聚焦换边框而不是画光圈；
 - 提交按钮用倒色（`label-primary` 底 + `bg-layer-3` 字），不是品牌色填充；
-- 状态只用颜色 + 文字成对出现，圆点从不单独承载含义。
+- 状态只用颜色 + 文字成对出现，图标从不单独承载含义。
 
 窄窗口（设置弹窗被拖窄，或 200% 缩放）靠容器查询 `@container npd-proxy (max-width: 520px)`：
 分段控件从「五列一行」变成「两列换行」，双列输入并单列，诊断表并单列，按钮占满整行；
 `min-width: 0` 与 `minmax(0, 1fr)` 保证长代理地址在任意宽度下换行而不撑破页面。
 颜色只用主题 token，因此亮/暗主题自动跟随。
 
+## 模型提示方式：系统前缀还是对话追加
+
+代理装好了，模型还得知道它存在（否则 `npm --proxy`、`git -c http.proxy=…` 这类只认显式
+参数的工具就会被模型绕过）。说明文字仍由 `renderProxyPrompt(state)` 生成，只在
+`policy.active === true` 时返回文本；放在哪里由 `settings.promptMode` 决定，默认 `append`。
+
+- `off`：不产出任何文本，模型收不到这段（环境变量仍在，模型得自己想到去读）。
+- `system`：注册 `systemPrompt.section({ name: 'net-proxy:routing', order: 480, text })`。
+  每次请求都带在系统提示词开头；开关代理或换方式使 `text` 出现/消失/变化时，前缀被
+  改写，provider 对整段对话的提示词缓存失效一次。这是从前的行为。
+- `append`：注册 `systemPrompt.context({ name: 'net-proxy:routing', order: 480,
+  interpolate: false, required: true, text: () => ... })`。DSH 的 runtime-context 投影在
+  每次组装时比较渲染后的 sections，只有内容变了才把带来源的快照作为一条 user 角色
+  `<system-reminder>` 消息追加到对话历史末尾。系统提示词从未改动，所以开关代理只多
+  追加一条消息，不破坏已有前缀缓存。`required: true` 让它在用户明确选了追加时，即使
+  preset 抑制了可选 runtime context 也仍会送达。
+
+系统提示词的 section 文本是字符串而非按次求值的 getter，因此 `refreshPromptNotice` 在每次
+`install()` 成功后被调用：先释放旧 section，只有当前是 `system` 模式且代理生效时才重新注册。
+append 的 provider 每次组装都现读 `state`，注册本身只在插件加载时发生一次，切换不会重复注册；
+两种放置共用 `name` 与 `order: 480`，但分属 section 与 context 两张表。切到 append 后，
+旧 section 被释放，provider 产出文本，下一次 runtime-context 快照把它带上并声明取代此前的
+快照；切回 `off` 或 `system` 后 provider 返回空串，快照不再含这段。卸载时两类注册一并释放。
+
+验证覆盖：`verify-host` 的默认值与归一化；`verify-route` 用假的 `systemPrompt` 服务记录
+section/context 注册并驱动三种模式切换与持久化；`verify-client` 的词典、表单接线和胶囊
+提示按 `promptMode` 变体。
+
+### 对话里的变更小提示
+
+`append` 和 `system` 除了各自给模型的路由说明，还会写一条用户能在对话页直接看到的变更记录：
+保存成功且代理配置发生变化（启用／关闭、来源、地址、绕过列表等），或者从其他模式切入
+`append`／`system` 且代理已生效时，Host 给每个在线且不是子代理的对话（`ctx.agents.list()`，跳过
+`session.header.origin === 'subagent'`）写入一条上下文消息；`off` 不写。
+
+- 消息是 `user` 角色的持久化 `user/message`，`source` 为 `{ kind: 'net-proxy', form: 'notice',
+  summary }`；摘要就是一行的状态变化，例如「代理已开启 · 自定义代理」「代理地址已更新 ·
+  自定义代理」「代理已关闭 · 当前直连」。DSH Chat 对 `notice` 使用 `ContextInjectionRow`，
+  摘要无需展开即可见，展开后是给模型的一句英文说明。
+- 保存处理在 `install()` 之前用 `describeState(state)` 留下旧视图，写盘成功后取新视图，交给
+  `proxyChangeNotice` 纯函数决定是否需要提示，再由 `appendProxyChangeNotice` 写入。源、地址、
+  启用状态与绕过列表都参与比较；仅凭据掩码变化不算地址变化，摘要与正文都不带地址或密码。
+  同值保存不重复写；切入 `append`／`system` 且代理正在生效时写一条当前状态记录（例如
+  「已切换为系统提示词 · 代理生效中（自定义代理）」）。`off` 模式不写。
+- **`system` 不依赖 DSH 自带的系统提示词更新行。** DSH 长会话只按尾部窗口加载历史；当窗口头
+  首次遇到指向更早节点的 replace 时，它前端的系统提示词状态机会进入 `uncertain` 并一直保持，
+  后面的 `system/message` 更新行因此不显示（上游 bug，实测点「加载并跳转到第 1 轮」加载全量
+  历史后才重新出现）。所以 `system` 模式也落一条插件自己的 `notice`，在对话页显示为
+  「上下文注入 net-proxy …」摘要行，不依赖那个可能缺失的原生行。切换后若代理未生效，仍按
+  真实状态写（例如「代理已关闭 · 当前直连」）。
+- 按 `agent.status` 选安全的落盘路径。空闲会话用 `agent.session.append('user/message', message,
+  { surfaceOp: 'append' })` 直接追加：这一行马上进入持久日志、出现在对话页，且不会唤醒模型
+  开一轮新回复。运行中的会话不能直接往 surface 写 user 消息，否则可能插进 `assistant(tool_call)`
+  与 `tool/result` 中间，破坏严格 provider 的顺序；此时用不唤醒的 `agent.inject(message)`，由驱动器
+  在下一个 pre-step 边界认领（若本轮不再有下一步，则留在收件箱等到下次被接纳的步骤）。两种路径
+  都不唤醒空闲会话，模型在下一次被接纳的请求里都能看到说明。单个会话或 registry 失败被隔离，
+  保存仍按成功返回。
+- 对应的注入机制仍是模型路由说明的常态来源（`append` 用 runtime-context provider，`system` 用
+  系统提示词 section）；这条 notice 只负责记录变更和给出一行可见提示，不替代原有提示文案。
+
+验证覆盖：`verify-host` 的 `proxy change notice` 测试各种启用、关闭、来源、地址、绕过、
+切入 `append`／`system` 与不触发情形（含两种模式各自的英文正文、`off` 静默）；`verify-route`
+用假 `agents`／`session.append`／`inject` 检查空闲根对话直接落盘、运行中对话只走 `inject`
+（不直接写 surface）、跳过子代理、承载 `notice` 摘要、同值不重复，以及会话写入失败时保存仍成功。
+
 ## 对话输入框里的状态胶囊
 
 设置页不是用户待着的地方——他们待在对话里。所以「现在走不走代理」这件事在 composer 的
-工具栏里也有一枚可点击的胶囊：一个 6px 圆点 + 「代理已启用 / 代理未启用」。它同时是
+工具栏里也有一枚可点击的胶囊：一个 16px 轮廓状态图标 + 「代理已启用 / 代理未启用」。它同时是
 设置页「启用代理」开关的第二个入口：点击与拨动开关都提交同一个 `settings.enabled`
-字段，走同一个 `save` 请求，两处通过共享路由状态即时同步。悬停给出当前来源
-（`chip.onHint` 里的 `{source}`）、点击会做什么，以及切换会付的上下文缓存代价；
-失败时胶囊显示「切换失败，点击重试」，标题带上 Host 的错误。
+字段，走同一个 `save` 请求，两处通过共享路由状态即时同步。悬停用「·」分隔的**一行短句**给出
+当前来源（`chip.onHint` 里的 `{source}`）、点击会做什么，以及只在代理实际生效
+（`policy.active === true`）时追加的必要缓存提示：生效中的系统提示词方式显示「切换会使上下文缓存
+失效」，对话追加显示「不破坏已有缓存」，不注入不加。未启用、直连或没有可用来源时本来就没有注入
+提示，关掉开关也不会改变前缀，所以不会拼上缓存警告；例如已生效且来源为自定义时显示「来源：自定义 ·
+点击停用 · 不破坏已有缓存」，未启用时提示只有「点击启用代理」。失败时胶囊显示「切换失败，点击重试」，
+悬停提示只显示 Host 的错误原因，不再重复动作说明。
 
 座位选的是 `conversation.input.left`，也就是**完全权限下拉框右边那一格**。composer 工具栏
 的排布是「`+` → 权限 → 计划 → `conversation.input.left`」，所以胶囊落在权限控件右侧；
@@ -333,12 +403,23 @@ Remote 的挂载方式就丢掉整段认证配置。既有路由已经过宿主�
 - **可点击的开关，不是装饰。** 原生 `<button>` + `role="switch"`，`aria-checked` 跟随
   `settings.enabled`，Tab 可到、Space/Enter 可切，有指针光标、hover 底色和 focus ring。
   文字用 `--dsw-alias-label-secondary` 起（浅色主题下 tertiary 对比度不足 AA），失败态放宽
-  标签上限以免截掉重试提示；切换中不画「正在启用 / 停用…」的中间态或脉冲圆点，标签停在
+  标签上限以免截掉重试提示；切换中不画「正在启用 / 停用…」的中间态或脉冲图标，标签停在
   原状态、等 Host 回复后一步切到新状态；这段时间忽略重复点击（同一时刻只发一个请求）；
-  失败不移动开关，并把原因留在标题里供重试。开关状态以 `settings.enabled` 为准（`aria-checked` 与点击方向
+  失败不移动开关，并把原因留在悬停提示里供重试。开关状态以 `settings.enabled` 为准（`aria-checked` 与点击方向
   由此决定），但可见文案不谎报生效：`policy.active` 为假时显示「代理已启用 · 直连」
-  或「代理已启用 · 无可用来源」，圆点用警示色而不是成功绿；只有真的走代理才是
-  「代理已启用」+ 绿点。同样的细节也挂在 `aria-describedby` 上，键盘聚焦与读屏同样能读到。
+  或「代理已启用 · 无可用来源」。图标颜色则只跟开关：开启为绿色，未启用继承正常文字色；错误时红色覆盖。
+  同样的状态细节也挂在 `aria-describedby` 上，键盘聚焦与读屏同样能读到。
+- **状态图标沿用权限切换列表的轮廓图标语言。** 从 `@deepseek-ai/dsh-client-ui-primitives/client`
+  取与权限盾牌同一套的 16px Medium 线稿 `IconWifiOutlineMedium`；所有状态共用同一 Wifi 轮廓，
+  不画斜杠、也不换 WifiOff 图形。16px、1.3px 描边、`currentColor`，与权限图标同高同重心；
+  默认继承按钮文字色（未启用就是正常无色，不额外调暗或加警示色），`data-on="true"` 时图标为
+  success 绿，错误态为 error 红且声明在绿色规则之后，可覆盖仍保持开启的旧状态。图标装饰性设置
+  `aria-hidden`，开关状态仍由按钮文字、`role="switch"` 与 `aria-checked` 表达。
+- **悬停提示和语音图标用同一个组件。** 触发器由 `@deepseek-ai/dsh-client-ui-primitives/client` 的
+  `Tooltip` 包住，参数与 composer 里的麦克风图标一致：`side: 'top'`、`portal: true`。深色气泡、
+  圆角、字号、间距、淡入、视口定位，以及按钮的 hover/focus 触发都来自 DSH 的共享 primitives 和
+  主题 token；本插件的 chip 样式不复制也不覆盖气泡 CSS。原生 `title` 已移除，避免浏览器再弹一层；
+  `aria-describedby` 仍指向隐藏 detail，读屏与键盘聚焦照常可读。
 - **尺寸借的是工具栏的，不是设置页的。** 28px 高、13/20 字、`--dsw-radius-sm`，与旁边的
   权限下拉框同高，否则整行会被这一格顶歪。6px 横向内边距是点击热区。窄容器
   （`@container (width<=560px)`）下与宿主一起收窄，标签优先省略，把宽度让给真正可操作的控件。

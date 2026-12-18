@@ -19,8 +19,12 @@ await section('settings normalization', () => {
   check('an absent file yields every default', Object.keys(defaults).length === Object.keys(host.DEFAULT_SETTINGS).length)
   check('the proxy starts disabled', defaults.enabled === false)
   check('the schema is exactly the documented set',
-    Object.keys(defaults).sort().join(',') === 'authUser,enabled,mode,noProxy,probeUrl,proxy',
+    Object.keys(defaults).sort().join(',') === 'authUser,enabled,mode,noProxy,probeUrl,promptMode,proxy',
     Object.keys(defaults).sort().join(','))
+  check('the default prompt mode is append', defaults.promptMode === 'append', String(defaults.promptMode))
+  check('the prompt modes are exported in order', host.PROMPT_MODES.join(',') === 'off,system,append', host.PROMPT_MODES.join(','))
+  check('an invalid prompt mode falls back to the default', host.normalizeSettings({ promptMode: 'nonsense' }).promptMode === 'append')
+  check('each prompt mode survives normalization', ['off', 'system', 'append'].every((mode) => host.normalizeSettings({ promptMode: mode }).promptMode === mode))
 
   const coerced = host.normalizeSettings({ enabled: 'yes', mode: 'nonsense', proxy: 42, noProxy: null })
   check('a non-boolean enabled falls back to the default', coerced.enabled === false)
@@ -255,6 +259,73 @@ await section('proxy notice', () => {
   check('the text never carries a credential', !/:\/\/[^/\s]*@/.test(on))
 })
 
+await section('proxy change notice', () => {
+  const view = ({
+    enabled = false, promptMode = 'append', active = false, source = 'off',
+    httpProxy, httpsProxy, noProxy = '',
+  }) => ({
+    settings: { enabled, promptMode },
+    policy: { active, source, httpProxy, httpsProxy, noProxy },
+  })
+  const activeCustom = (overrides = {}) => view({
+    enabled: true, active: true, source: 'custom',
+    httpProxy: 'http://127.0.0.1:7890', httpsProxy: 'http://127.0.0.1:7890', ...overrides,
+  })
+  const disabled = view({ promptMode: 'append' })
+  const disabledSystem = view({ promptMode: 'system' })
+
+  const enabled = host.proxyChangeNotice(disabled, activeCustom())
+  check('enabling the proxy in append mode produces a visible notice', enabled?.summary === '代理已开启 · 自定义代理', String(enabled?.summary))
+  check('the notice has a readable model-facing account', typeof enabled?.content === 'string' && enabled.content.includes('now active') && enabled.content.includes('source: custom'))
+  check('an unchanged append save produces no notice', host.proxyChangeNotice(activeCustom(), activeCustom()) === undefined)
+  check('a non-injecting destination produces no notice', host.proxyChangeNotice(disabled, activeCustom({ promptMode: 'off' })) === undefined)
+  check('leaving an injecting mode for off produces no new notice', host.proxyChangeNotice(activeCustom(), activeCustom({ promptMode: 'off' })) === undefined)
+  const enabledSystem = host.proxyChangeNotice(disabledSystem, activeCustom({ promptMode: 'system' }))
+  check('enabling in system prompt mode also produces a visible notice', enabledSystem?.summary === '代理已开启 · 自定义代理', String(enabledSystem?.summary))
+  check('the system-mode notice explains that routing lives in the system prompt', enabledSystem?.content.includes('now active') === true && enabledSystem.content.includes('system prompt') && !enabledSystem.content.includes('Apply the network-proxy routing notice'))
+  check('an unchanged system-mode save produces no notice', host.proxyChangeNotice(activeCustom({ promptMode: 'system' }), activeCustom({ promptMode: 'system' })) === undefined)
+  const systemAddress = host.proxyChangeNotice(activeCustom({ promptMode: 'system' }), activeCustom({ promptMode: 'system', httpProxy: 'http://127.0.0.1:7891', httpsProxy: 'http://127.0.0.1:7891' }))
+  check('a system-mode address change is recorded with append-mode-equivalent wording', systemAddress?.summary === '代理地址已更新 · 自定义代理' && systemAddress.content.includes('system prompt') && !systemAddress.content.includes('Apply'), String(systemAddress?.summary))
+  check('a system-mode direct change after active routing explains the system prompt no longer routes', host.proxyChangeNotice(activeCustom({ promptMode: 'system' }), view({ enabled: true, promptMode: 'system', active: false, source: 'direct' }))?.content.includes('system prompt no longer carries') === true)
+
+  const sourceChanged = host.proxyChangeNotice(activeCustom(), activeCustom({ source: 'system', httpProxy: 'http://system:8080', httpsProxy: 'http://system:8080' }))
+  check('a source change names both sides', sourceChanged?.summary === '代理来源已切换 · 自定义代理 → 系统代理', String(sourceChanged?.summary))
+  const addressChanged = host.proxyChangeNotice(activeCustom(), activeCustom({ httpProxy: 'http://127.0.0.1:7891', httpsProxy: 'http://127.0.0.1:7891' }))
+  check('an endpoint change is recorded as an address update', addressChanged?.summary === '代理地址已更新 · 自定义代理', String(addressChanged?.summary))
+  const bypassChanged = host.proxyChangeNotice(activeCustom(), activeCustom({ noProxy: 'localhost,127.0.0.1,::1,[::1],.internal' }))
+  check('a bypass-list change is recorded', bypassChanged?.summary === '代理绕过列表已更新 · 自定义代理', String(bypassChanged?.summary))
+
+  // describeState() masks credentials with ***@. A first password only changes
+  // that mask, not the address, so it must not be reported as an address edit.
+  const beforeCredential = activeCustom({ httpsProxy: 'http://127.0.0.1:7890' })
+  const afterCredential = activeCustom({ httpsProxy: 'http://***@127.0.0.1:7890' })
+  check('masked userinfo alone is not an address change', host.proxyChangeNotice(beforeCredential, afterCredential) === undefined)
+  check('the notice never echoes a credential', !JSON.stringify(enabled).includes('***@') && !JSON.stringify(enabled).includes('secret'))
+
+  const closed = host.proxyChangeNotice(activeCustom(), view({ enabled: false, promptMode: 'append', active: false, source: 'off' }))
+  check('turning the proxy off records the return to direct', closed?.summary === '代理已关闭 · 当前直连', String(closed?.summary))
+  check('the off notice tells the model earlier routing notes no longer apply', closed?.content.includes('no longer active') && closed.content.includes('no longer apply'))
+  const direct = host.proxyChangeNotice(activeCustom(), view({ enabled: true, promptMode: 'append', active: false, source: 'direct' }))
+  check('switching to deliberate direct is recorded distinctly', direct?.summary === '代理已切换为主动直连 · 不走代理', String(direct?.summary))
+  const unavailable = host.proxyChangeNotice(activeCustom(), view({ enabled: true, promptMode: 'append', active: false, source: 'none' }))
+  check('an unavailable source after an active proxy is recorded', unavailable?.summary === '代理已停用 · 暂无可用来源，当前直连', String(unavailable?.summary))
+  const startedIncomplete = host.proxyChangeNotice(disabled, view({ enabled: true, promptMode: 'append', active: false, source: 'none' }))
+  check('enabling an incomplete proxy is still recorded as enabled-but-direct', startedIncomplete?.summary === '已启用代理 · 暂无可用来源，当前直连', String(startedIncomplete?.summary))
+
+  const enteredAppend = host.proxyChangeNotice(activeCustom({ promptMode: 'system' }), activeCustom({ promptMode: 'append' }))
+  check('entering append with a live proxy records the state for the chat', enteredAppend?.summary === '已切换为对话追加 · 代理生效中（自定义代理）', String(enteredAppend?.summary))
+  check('entering append without a live proxy stays silent', host.proxyChangeNotice(disabled, disabled) === undefined)
+  const enteredSystem = host.proxyChangeNotice(activeCustom({ promptMode: 'append' }), activeCustom({ promptMode: 'system' }))
+  check('entering system prompt mode with a live proxy records the mode change', enteredSystem?.summary === '已切换为系统提示词 · 代理生效中（自定义代理）', String(enteredSystem?.summary))
+  check('the entered-system notice tells the model the routing instructions moved', enteredSystem?.content.includes('The system prompt now carries the network-proxy routing instructions') === true)
+  check('entering system prompt mode without a live proxy stays silent', host.proxyChangeNotice(disabledSystem, disabledSystem) === undefined)
+
+  // User-entered source ids are not restricted by the pure helper; keep the
+  // durable summary within the DSH notice bound even for an unknown one.
+  const longSource = 'x'.repeat(200)
+  const longNotice = host.proxyChangeNotice(disabled, activeCustom({ source: longSource }))
+  check('an overlong summary is bounded for the durable notice', longNotice?.summary.length === 120 && longNotice.summary.endsWith('…'), String(longNotice?.summary.length))
+})
 await section('activation surface', () => {
   const source = String(host.name)
   check('the plugin exports its module name', source === 'netProxy', source)

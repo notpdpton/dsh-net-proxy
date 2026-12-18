@@ -37,6 +37,7 @@
  */
 
 import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import { createRequire } from 'node:module'
@@ -92,6 +93,18 @@ export const SUPPORTED_SCHEMES = ['http:', 'https:', 'socks:', 'socks5:']
 /** Settings sources, in the order `auto` tries them. */
 export const MODES = ['auto', 'system', 'custom', 'env', 'direct']
 
+/**
+ * How the model is told that proxy routing is in force.
+ *
+ * - `off` says nothing.
+ * - `system` writes a system-prompt section. Changing it alters the prompt prefix, so
+ *   the provider's prompt cache for the whole conversation is invalidated.
+ * - `append` adds a sourced runtime-context snapshot at the END of the conversation
+ *   history (a user-role `<system-reminder>` message). The system prompt never changes,
+ *   so existing prefix cache stays valid across toggles.
+ */
+export const PROMPT_MODES = ['off', 'system', 'append']
+
 /** Proxy names this component reads from the launch environment. */
 export const ENV_NAMES = ['http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY', 'no_proxy', 'NO_PROXY']
 
@@ -99,6 +112,8 @@ export const ENV_NAMES = ['http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROX
 export const DEFAULT_SETTINGS = {
   /** Off by default: a component that silently rewrites routing on install would surprise the user. */
   enabled: false,
+  /** How the model is told about routing when a proxy is active. Append is the cache-safe default. */
+  promptMode: 'append',
   /** Where a proxy comes from when enabled. */
   mode: 'auto',
   /** The proxy endpoint used for both schemes. */
@@ -144,6 +159,7 @@ export function normalizeSettings(raw) {
   const pickText = (key) => (typeof source[key] === 'string' ? source[key].trim() : DEFAULT_SETTINGS[key])
   return {
     enabled: pickBool('enabled'),
+    promptMode: pickEnum('promptMode', PROMPT_MODES),
     mode: pickEnum('mode', MODES),
     proxy: pickText('proxy'),
     noProxy: pickText('noProxy'),
@@ -1578,6 +1594,9 @@ export function apply(ctx) {
               }
               if (endpoint === 'save') {
                 const previous = state.settings
+                // Captured before install(): this is the old routing/source/URL view the
+                // visible change notice compares against after a successful save.
+                const beforeChange = describeState(state)
                 const proposed = normalizeSettings({ ...state.settings, ...(body?.settings ?? {}) })
                 // A value the user typed that the transport cannot honour is a
                 // refusal, not a silent fall-through to a direct connection.
@@ -1643,7 +1662,14 @@ export function apply(ctx) {
                 }
                 state.diagnostics = []
                 await writeSettings(state.file ?? (await settingsPath(ctx)), state.settings)
-                reply(response, 200, { ok: true, value: describeState(state) })
+                const afterChange = describeState(state)
+                // In append and system prompt modes a change is also a visible, durable
+                // one-line hint in the live conversations. System mode must not rely on
+                // DSH's native system-prompt update row (it can disappear with a tail-
+                // windowed history). This runs after success: failures to write the
+                // notice are contained inside the helper and never undo routing.
+                appendProxyChangeNotice(ctx, beforeChange, afterChange)
+                reply(response, 200, { ok: true, value: afterChange })
                 return
               }
               if (endpoint === 'probe') {
@@ -1736,7 +1762,7 @@ export function apply(ctx) {
     )
   })
 
-  // Tell the model the proxy exists.
+  // Tell the model the proxy exists, in the way the user chose (`promptMode`).
   //
   // Without this the feature is incomplete in a way that does not show up in testing:
   // environment variables cover programs that read them, but plenty of tools only accept
@@ -1744,9 +1770,11 @@ export function apply(ctx) {
   // `-Dhttps.proxyHost`, a Go binary's own settings). A model that does not know a proxy
   // exists cannot choose to pass one on.
   //
-  // The text is generated from live state on every prompt build, so it can only describe
-  // a proxy that is actually installed: switched off means no section at all, not a
-  // stale paragraph claiming routing that is not there.
+  // The text is generated from live state on every assembly, so it only exists while a
+  // proxy is actually installed — switched off means nothing in every mode. `system`
+  // writes a system-prompt section; `append` supplies a runtime-context snapshot that
+  // the loop materializes as a sourced user message at the END of conversation history;
+  // `off` gives the model nothing.
   ctx.inject(['systemPrompt'], (scoped) => {
     // A profile can compose this component without the prompt service, and the service
     // itself may be absent from a bare context. Announcing the proxy is a courtesy, not a
@@ -1758,6 +1786,9 @@ export function apply(ctx) {
       const refresh = () => {
         if (typeof disposeSection === 'function') disposeSection()
         disposeSection = undefined
+        // Only `system` uses the system prompt. `off` writes nowhere, and `append` uses
+        // the runtime-context registration below.
+        if (state.settings.promptMode !== 'system') return
         const text = renderProxyPrompt(state)
         if (text === undefined) return
         disposeSection = sections.section({
@@ -1771,10 +1802,28 @@ export function apply(ctx) {
       // registered once would keep announcing a port that no longer exists.
       refreshPromptNotice = refresh
       refresh()
+      // Append mode. Runtime context is rendered at the end of the request history as a
+      // sourced user-role snapshot; it never touches the system prompt, so toggling the
+      // proxy keeps the existing prefix cache intact. The loop re-evaluates this provider
+      // each step and emits a new snapshot only when the rendered sections change.
+      // `required` keeps the reminder even in presets that suppress optional runtime
+      // context: choosing append mode is an explicit request for it.
+      const disposeContext = typeof sections.context === 'function'
+        ? sections.context({
+          name: 'net-proxy:routing',
+          order: 480,
+          text: () => (state.settings.promptMode === 'append'
+            ? renderProxyPrompt(state) ?? ''
+            : ''),
+          interpolate: false,
+          required: true,
+        })
+        : undefined
       return () => {
         refreshPromptNotice = undefined
         if (typeof disposeSection === 'function') disposeSection()
         disposeSection = undefined
+        if (typeof disposeContext === 'function') disposeContext()
       }
     }, 'net-proxy: proxy notice')
   })
@@ -1810,15 +1859,16 @@ export function apply(ctx) {
  *
  * TWO CONSTRAINTS SHAPE THIS TEXT.
  *
- * 1. IT MUST NOT NAME AN ADDRESS. This section sits at the front of every request, so
- *    any byte that changes between turns invalidates the provider prompt cache for the
- *    whole conversation. The relay port is exactly such a byte: it is whatever was free
- *    when the relay started. The text points at the environment instead, which already
- *    holds the address, and the model reads it when it needs it.
+ * 1. IT MUST NOT NAME AN ADDRESS. In system-prompt mode any byte that changes between
+ *    turns invalidates the provider prompt cache for the whole conversation; in append
+ *    mode it would add replay noise. The relay port is exactly such a byte: it is
+ *    whatever was free when the relay started. The text points at the environment
+ *    instead, which already holds the address, and the model reads it when it needs it.
  *
- * 2. IT DEPENDS ONLY ON WHETHER ROUTING IS ON. Switched off means `undefined` and no
- *    section at all; switched on means this fixed paragraph. The cache can only be
- *    affected at the moment the user flips the switch — a change they asked for.
+ * 2. IT EXISTS ONLY WHILE A PROXY IS ACTIVE. Switched off (or enabled with no usable
+ *    route) means `undefined` and no text at all; active means this fixed paragraph.
+ *    Whether it goes in the system prompt or an appended context is the user's
+ *    `promptMode` choice.
  *
  * @param state - the live state.
  * @returns the text, or `undefined` when there is nothing to say.
@@ -1835,4 +1885,200 @@ export function renderProxyPrompt(state) {
     '- Prefer that route over attempting a direct connection when a host fails. If going direct worked, this routing would not be needed.',
     '- This applies only while the plugin is switched on, and only to this machine.',
   ].join('\n')
+}
+
+/** Source kind stamped on the visible proxy-change notice written in prompt modes that inject routing. */
+export const PROXY_CHANGE_SOURCE = 'net-proxy'
+
+/** Prompt modes whose live conversations get a durable visible change notice. */
+const NOTICE_PROMPT_MODES = new Set(['append', 'system'])
+
+/** Human labels for the effective policy source shown in a change summary. */
+const PROXY_SOURCE_LABELS = {
+  custom: '自定义代理',
+  system: '系统代理',
+  env: '环境变量',
+  direct: '直连',
+  none: '无可用来源',
+  off: '未启用',
+  auto: '自动选择',
+}
+
+/** One-line source label; unknown by-value sources stay visible instead of working silently. */
+function proxySourceLabel(source) {
+  return PROXY_SOURCE_LABELS[source] ?? String(source ?? '未知')
+}
+
+/**
+ * Describe a proxy change for the visible notice inserted in the app's own chat row.
+ *
+ * `before` and `after` are `describeState()` views: the URLs are already
+ * redacted, and stripping userinfo again lets a credential change compare as a
+ * credential change rather than as an address change. The summary is the
+ * collapsed row text in Chat; `content` is the one-shot model-facing account.
+ * Both `append` and `system` write this row: DSH's native system-prompt update row
+ * is unreliable in long sessions that load only their tail, so the system prompt
+ * placement must not depend on it for visible confirmation. `off` writes nothing.
+ * Same-value saves and destinations that inject no routing stay silent; entering
+ * an injecting mode is recorded only while the proxy is live.
+ *
+ * @param before - state description captured before the successful save.
+ * @param after - state description after the proxy was installed.
+ * @returns `{ summary, content }`, or `undefined` when no row belongs here.
+ */
+export function proxyChangeNotice(before, after) {
+  const prior = before ?? {}
+  const next = after ?? {}
+  const oldSettings = prior.settings ?? {}
+  const newSettings = next.settings ?? {}
+  const promptMode = newSettings.promptMode
+  if (!NOTICE_PROMPT_MODES.has(promptMode)) return undefined
+  const oldPolicy = prior.policy ?? {}
+  const newPolicy = next.policy ?? {}
+  const wasSameMode = oldSettings.promptMode === promptMode
+  const wasEnabled = oldSettings.enabled === true
+  const nowEnabled = newSettings.enabled === true
+  const wasActive = oldPolicy.active === true
+  const nowActive = newPolicy.active === true
+  const oldSource = oldPolicy.source ?? 'off'
+  const newSource = newPolicy.source ?? 'off'
+  const oldHttp = stripCredentials(oldPolicy.httpProxy ?? '')
+  const newHttp = stripCredentials(newPolicy.httpProxy ?? '')
+  const oldHttps = stripCredentials(oldPolicy.httpsProxy ?? '')
+  const newHttps = stripCredentials(newPolicy.httpsProxy ?? '')
+  const oldBypass = oldPolicy.noProxy ?? ''
+  const newBypass = newPolicy.noProxy ?? ''
+  const source = proxySourceLabel(newSource)
+  const routeChanged = wasEnabled !== nowEnabled
+    || wasActive !== nowActive
+    || oldSource !== newSource
+    || oldHttp !== newHttp
+    || oldHttps !== newHttps
+    || oldBypass !== newBypass
+  // Switching into a routing-injecting mode is itself worth a visible record while
+  // a proxy is live: the routing note now travels there. This also covers the
+  // append <-> system move, which changes where the instructions live.
+  if (!wasSameMode && !routeChanged) {
+    if (!nowActive) return undefined
+    if (promptMode === 'system') {
+      return {
+        summary: `已切换为系统提示词 · 代理生效中（${source}）`,
+        content: `The system prompt now carries the network-proxy routing instructions. The proxy is active (source: ${newSource}).`,
+      }
+    }
+    return {
+      summary: `已切换为对话追加 · 代理生效中（${source}）`,
+      content: `The conversation now records network-proxy notices as appended context messages. The proxy is active (source: ${newSource}).`,
+    }
+  }
+  if (wasSameMode && !routeChanged) return undefined
+
+  let summary
+  if (nowActive) {
+    if (wasActive) {
+      if (oldSource !== newSource) summary = `代理来源已切换 · ${proxySourceLabel(oldSource)} → ${source}`
+      else if (oldHttp !== newHttp || oldHttps !== newHttps) summary = `代理地址已更新 · ${source}`
+      else if (oldBypass !== newBypass) summary = `代理绕过列表已更新 · ${source}`
+      else if (!wasEnabled) summary = `代理已开启 · ${source}`
+    } else {
+      summary = !wasEnabled ? `代理已开启 · ${source}` : `代理已生效 · ${source}`
+    }
+  } else if (wasActive) {
+    summary = newSource === 'off'
+      ? '代理已关闭 · 当前直连'
+      : newSource === 'direct'
+        ? '代理已切换为主动直连 · 不走代理'
+        : newSource === 'none'
+          ? '代理已停用 · 暂无可用来源，当前直连'
+          : `代理已停用 · 当前直连（${source}）`
+  } else if (wasEnabled !== nowEnabled) {
+    summary = nowEnabled
+      ? (newSource === 'direct' ? '已启用主动直连 · 不走代理' : '已启用代理 · 暂无可用来源，当前直连')
+      : '代理已关闭 · 当前直连'
+  } else if (oldSource !== newSource || oldHttp !== newHttp || oldHttps !== newHttps || oldBypass !== newBypass) {
+    summary = '代理设置已更新 · 当前直连'
+  }
+  if (summary === undefined) return undefined
+
+  let content
+  if (promptMode === 'system') {
+    // The system prompt is the standing routing note here, so this visible row
+    // is a change record only. Do not tell the model to apply an appended notice.
+    if (nowActive) {
+      content = wasActive
+        ? `The network proxy configuration changed. The proxy remains active (source: ${newSource}). The system prompt carries the network-proxy routing instructions.`
+        : `The network proxy configuration changed. The proxy is now active (source: ${newSource}). The system prompt now carries the network-proxy routing instructions.`
+    } else if (wasActive) {
+      content = 'The network proxy configuration changed. The proxy is no longer active; requests connect directly. The system prompt no longer carries the network-proxy routing instructions.'
+    } else if (nowEnabled) {
+      content = 'The network proxy is enabled but no usable proxy source is active; requests connect directly. The system prompt carries no network-proxy routing instructions.'
+    } else {
+      content = 'The network proxy was switched off; requests connect directly. The system prompt carries no network-proxy routing instructions.'
+    }
+  } else if (nowActive) {
+    content = wasActive
+      ? `The network proxy configuration changed. The proxy remains active (source: ${newSource}). Apply the latest network-proxy routing notice.`
+      : `The network proxy configuration changed. The proxy is now active (source: ${newSource}). Apply the network-proxy routing notice.`
+  } else if (wasActive) {
+    content = 'The network proxy configuration changed. The proxy is no longer active; requests connect directly. Earlier network-proxy routing notices no longer apply.'
+  } else if (nowEnabled) {
+    content = 'The network proxy is enabled but no usable proxy source is active; requests connect directly. Earlier network-proxy routing notices do not apply.'
+  } else {
+    content = 'The network proxy was switched off; requests connect directly. Earlier network-proxy routing notices no longer apply.'
+  }
+  const bounded = summary.length <= 120 ? summary : `${summary.slice(0, 119)}…`
+  return { summary: bounded, content }
+}
+
+/**
+ * Append the change notice to every live, non-subagent conversation.
+ *
+ * The notice is written for both injecting prompt modes so the user gets a
+ * visible confirmation even when DSH's own system-prompt update row is missing.
+ * Writing the durable user/message directly makes the row visible now, even
+ * while the agent is idle, without waking it into a model turn. The routing
+ * instructions still come from their own placement (system section or runtime
+ * context), so this notice stays a small record and never replaces them. A
+ * failed notice is deliberately contained: the routing change and its settings
+ * save already succeeded and must not be rolled back for a presentation detail.
+ *
+ * @param ctx - the Host context, used only to look up live agents.
+ * @param before - state description before the save.
+ * @param after - state description after the save succeeded.
+ */
+export function appendProxyChangeNotice(ctx, before, after) {
+  const change = proxyChangeNotice(before, after)
+  if (change === undefined) return
+  const content = [{ type: 'text', text: change.content }]
+  try {
+    const agents = typeof ctx?.get === 'function' ? ctx.get('agents') : undefined
+    if (agents === undefined || typeof agents.list !== 'function') return
+    for (const agent of agents.list()) {
+      if (agent?.session?.header?.origin === 'subagent') continue
+      try {
+        const message = {
+          id: randomUUID(),
+          role: 'user',
+          content,
+          source: { kind: PROXY_CHANGE_SOURCE, form: 'notice', summary: change.summary },
+        }
+        if (agent.status === 'idle') {
+          // An idle log can show the row right away. Appending a user message in the
+          // middle of a turn could interleave a tool call with its result, so only
+          // the idle case may write the surface directly.
+          if (typeof agent.session?.append === 'function') {
+            agent.session.append('user/message', message, { surfaceOp: 'append' })
+          }
+        } else if (typeof agent.inject === 'function') {
+          // A running agent claims injected context at its next pre-step boundary,
+          // which keeps tool calls and their results adjacent in model history.
+          agent.inject(message)
+        }
+      } catch {
+        // One dead session must not prevent the other conversations from noting it.
+      }
+    }
+  } catch {
+    // A notice is a courtesy. Never fail the save that already changed routing.
+  }
 }

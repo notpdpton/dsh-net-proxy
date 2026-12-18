@@ -46,15 +46,85 @@ const credentials = {
   },
 }
 
+const promptSections = []
+const promptContexts = []
+/** Every attempt to append a visible proxy-change notice, in call order. */
+const noticeCalls = []
+const noticeAgents = [
+  {
+    label: 'root',
+    status: 'idle',
+    session: {
+      header: {},
+      append(type, message, options) {
+        noticeCalls.push({ label: 'root', via: 'append', type, message, options })
+        return { type, data: message, seq: 1, time: 0 }
+      },
+    },
+  },
+  {
+    label: 'running',
+    status: 'running',
+    session: {
+      header: {},
+      append(type, message, options) {
+        noticeCalls.push({ label: 'running', via: 'append', type, message, options })
+      },
+    },
+    inject(message) {
+      noticeCalls.push({ label: 'running', via: 'inject', message })
+    },
+  },
+  {
+    label: 'subagent',
+    status: 'idle',
+    session: {
+      header: { origin: 'subagent' },
+      append(type, message, options) {
+        noticeCalls.push({ label: 'subagent', type, message, options })
+        return { type, data: message, seq: 1, time: 0 }
+      },
+    },
+  },
+  {
+    // One dead session must not turn a successful save into an error.
+    label: 'broken',
+    status: 'idle',
+    session: {
+      header: {},
+      append(type, message, options) {
+        noticeCalls.push({ label: 'broken', type, message, options })
+        throw new Error('this session is gone')
+      },
+    },
+  },
+]
+
+/** Register one prompt definition in a stub registry and return its exact disposer. */
+function trackPrompt(registry, definition) {
+  registry.push(definition)
+  return () => {
+    const index = registry.indexOf(definition)
+    if (index !== -1) registry.splice(index, 1)
+  }
+}
+
 const services = {
   credentials,
+  agents: { list: () => noticeAgents },
   webServer: {
     register(entry) {
       routes.push(entry)
       return () => {}
     },
   },
-
+  // The two registrations the Host uses to tell the model about the proxy. The real
+  // service owns persistence and snapshot dedupe; this stub only records which
+  // placement is live and lets the test call its text provider.
+  systemPrompt: {
+    section(definition) { return trackPrompt(promptSections, definition) },
+    context(definition) { return trackPrompt(promptContexts, definition) },
+  },
 }
 
 const ctx = {
@@ -64,6 +134,7 @@ const ctx = {
   },
   inject(deps, callback) {
     const scoped = {
+      ...services,
       get: (name) => services[name],
       effect: (fn) => {
         const dispose = fn()
@@ -288,6 +359,141 @@ await section('probe endpoint', async () => {
   const proxiedAgain = await post('probe', { settings: { enabled: true, mode: 'custom', proxy: '127.0.0.1:7890', probeUrl: originUrl } })
   check('a later snapshot still reports its own route', proxiedAgain.body?.value?.route?.proxied === true)
   check('the probe leaves the applied policy alone', (await post('status')).body?.value?.settings?.enabled === true)
+})
+
+await section('prompt placement', async () => {
+  const initial = await post('status')
+  check('fresh settings default to append mode', initial.body?.value?.settings?.promptMode === 'append', String(initial.body?.value?.settings?.promptMode))
+  check('the append context registers exactly once', promptContexts.length === 1 && promptContexts[0].name === 'net-proxy:routing', String(promptContexts.length))
+  const context = promptContexts[0]
+  check('the context uses the shared routing slot order', context.order === 480, String(context.order))
+  check('the context text is not prompt-variable interpolated', context.interpolate === false)
+  check('the context is required so runtime-context suppression cannot silently drop it', context.required === true)
+  check('append mode registers no system-prompt section', promptSections.length === 0, String(promptSections.length))
+  check('append mode supplies the notice while routing is active',
+    typeof context.text() === 'string' && context.text().includes('http_proxy') && context.text().includes('## Network proxy'))
+
+  // System prompt: one section appears while the mode is system and routing is active.
+  const systemSave = await post('save', { settings: { promptMode: 'system' } })
+  check('switching to system mode is accepted', systemSave.body?.ok === true, JSON.stringify(systemSave.body?.error))
+  check('the reply reports the chosen mode', systemSave.body?.value?.settings?.promptMode === 'system')
+  check('system mode registers one system-prompt section', promptSections.length === 1 && promptSections[0].name === 'net-proxy:routing', String(promptSections.length))
+  check('the section uses the documented order', promptSections[0]?.order === 480, String(promptSections[0]?.order))
+  check('the section carries the routing notice', typeof promptSections[0]?.text === 'string' && promptSections[0].text.includes('http_proxy'))
+  check('the append context goes silent in system mode', context.text() === '')
+  const persisted = JSON.parse(await readFile(join(directory, host.SETTINGS_FILE), 'utf8'))
+  check('the prompt mode is written to settings', persisted.promptMode === 'system', String(persisted.promptMode))
+  check('no second context registration appeared', promptContexts.length === 1, String(promptContexts.length))
+
+  // Off: neither placement is live.
+  const offSave = await post('save', { settings: { promptMode: 'off' } })
+  check('switching to off is accepted', offSave.body?.ok === true)
+  check('off mode removes the system-prompt section', promptSections.length === 0, String(promptSections.length))
+  check('off mode silences the append context', context.text() === '')
+
+  // Back to append: the same context definition is reused, never duplicated.
+  const appendSave = await post('save', { settings: { promptMode: 'append' } })
+  check('switching back to append is accepted', appendSave.body?.ok === true)
+  check('append mode still has no system-prompt section', promptSections.length === 0)
+  check('append mode restores the contextual notice', context.text().includes('http_proxy'))
+  check('the context registration was not duplicated', promptContexts.length === 1, String(promptContexts.length))
+
+  // The placement does not change the routing gate: switching the proxy off must hide
+  // the notice in every mode, and switching it on must bring it back.
+  await post('save', { settings: { enabled: false } })
+  check('routing off silences the append context', context.text() === '')
+  await post('save', { settings: { enabled: true } })
+  check('routing back on restores the append context', context.text().includes('http_proxy'))
+})
+
+await section('proxy change notices', async () => {
+  const save = async settings => post('save', { settings })
+  const roots = () => noticeCalls.filter((call) => call.label === 'root')
+  const reset = () => { noticeCalls.length = 0 }
+  const baseline = {
+    enabled: true, mode: 'custom', proxy: '127.0.0.1:7890', noProxy: '', promptMode: 'append',
+  }
+  const prepared = await save(baseline)
+  check('the notice baseline is active in append mode', prepared.body?.ok === true && prepared.body?.value?.policy?.active === true && prepared.body?.value?.settings?.promptMode === 'append', JSON.stringify(prepared.body?.error))
+  reset()
+
+  let saved = await save(baseline)
+  check('saving the same append settings writes no visible notice', saved.body?.ok === true && noticeCalls.length === 0, String(noticeCalls.length))
+
+  // One actual change: the root conversation gets one durable notice, the
+  // subagent is skipped, and the deliberately broken session cannot fail the save.
+  reset()
+  saved = await save({ enabled: false })
+  const offCall = roots()[0]
+  check('turning the proxy off still succeeds with a broken agent present', saved.body?.ok === true, JSON.stringify(saved.body?.error))
+  check('exactly one root conversation receives the off notice', roots().length === 1, String(roots().length))
+  check('the subagent conversation is skipped', noticeCalls.every((call) => call.label !== 'subagent'))
+  check('the dead conversation is attempted and contained', noticeCalls.some((call) => call.label === 'broken'))
+  const runningInject = noticeCalls.find((call) => call.label === 'running')
+  check('a running conversation receives the notice through inject at a safe boundary', runningInject?.via === 'inject' && runningInject?.message?.source?.summary === '代理已关闭 · 当前直连', String(runningInject?.via))
+  check('a running conversation is never appended to its in-flight surface', noticeCalls.every((call) => !(call.label === 'running' && call.via === 'append')))
+  check('the injected notice is a separately identified user message', runningInject?.message?.role === 'user' && typeof runningInject?.message?.id === 'string' && runningInject.message.id !== offCall?.message?.id && runningInject?.message?.source?.form === 'notice')
+  check('the notice is appended as a user message', offCall?.type === 'user/message' && offCall?.options?.surfaceOp === 'append')
+  check('the notice carries a fresh message identity', typeof offCall?.message?.id === 'string' && /^[0-9a-f-]{36}$/.test(offCall.message.id), String(offCall?.message?.id))
+  check('the notice source selects the collapsed notice presentation', offCall?.message?.source?.kind === 'net-proxy' && offCall.message.source.form === 'notice')
+  check('the collapsed line records the proxy turn-off', offCall?.message?.source?.summary === '代理已关闭 · 当前直连', String(offCall?.message?.source?.summary))
+  check('the model-facing content explains the new direct state', offCall?.message?.content?.[0]?.type === 'text' && offCall.message.content[0].text.includes('no longer active') && offCall.message.content[0].text.includes('no longer apply'))
+  check('the notice carries no password field', !JSON.stringify(offCall?.message).includes('secret'))
+
+  reset()
+  saved = await save({ enabled: true })
+  const onCall = roots()[0]
+  check('turning the proxy back on writes an on notice', saved.body?.ok === true && roots().length === 1 && onCall?.message?.source?.summary === '代理已开启 · 自定义代理', String(onCall?.message?.source?.summary))
+  check('the on notice tells the model the proxy is now active', onCall?.message?.content?.[0]?.text?.includes('now active') === true && onCall.message.content[0].text.includes('source: custom'))
+
+  reset()
+  saved = await save({ proxy: '127.0.0.1:7891' })
+  check('changing the address while active writes an address notice', saved.body?.ok === true && roots().length === 1 && roots()[0]?.message?.source?.summary === '代理地址已更新 · 自定义代理', String(roots()[0]?.message?.source?.summary))
+
+  reset()
+  saved = await save({ noProxy: 'example.com' })
+  check('changing the bypass list while active writes a bypass notice', saved.body?.ok === true && roots().length === 1 && roots()[0]?.message?.source?.summary === '代理绕过列表已更新 · 自定义代理', String(roots()[0]?.message?.source?.summary))
+
+  // Both injecting prompt modes write notices. System mode deliberately does not
+  // rely on DSH's native system-prompt update row, which can disappear in a long
+  // session that only loaded its tail. `off` remains silent on mode switches.
+  reset()
+  saved = await save({ promptMode: 'system' })
+  const enteredSystemCall = roots()[0]
+  check('switching to system prompt mode with a live proxy writes a visible notice', saved.body?.ok === true && roots().length === 1 && enteredSystemCall?.message?.source?.summary === '已切换为系统提示词 · 代理生效中（自定义代理）', String(enteredSystemCall?.message?.source?.summary))
+  check('the system-mode switch notice explains that routing lives in the system prompt', enteredSystemCall?.message?.content?.[0]?.text?.includes('system prompt') === true && !enteredSystemCall.message.content[0].text.includes('appended context messages'))
+  reset()
+  saved = await save({ enabled: false })
+  check('proxy changes in system prompt mode write a visible notice', saved.body?.ok === true && roots().length === 1 && roots()[0]?.message?.source?.summary === '代理已关闭 · 当前直连', String(roots()[0]?.message?.source?.summary))
+  check('the system-mode off notice tells the model the system prompt no longer carries routing', roots()[0]?.message?.content?.[0]?.text?.includes('system prompt no longer carries') === true)
+  reset()
+  saved = await save({ promptMode: 'append' })
+  check('entering append with no live proxy writes no notice', saved.body?.ok === true && noticeCalls.length === 0, String(noticeCalls.length))
+
+  reset()
+  saved = await save({ enabled: true })
+  check('enabling while already in append writes the activation notice', saved.body?.ok === true && roots().length === 1 && roots()[0]?.message?.source?.summary === '代理已开启 · 自定义代理', String(roots()[0]?.message?.source?.summary))
+  reset()
+  saved = await save({ promptMode: 'system' })
+  check('switching to system prompt mode again records the live mode change', saved.body?.ok === true && roots().length === 1 && roots()[0]?.message?.source?.summary === '已切换为系统提示词 · 代理生效中（自定义代理）', String(roots()[0]?.message?.source?.summary))
+  reset()
+  saved = await save({ promptMode: 'append' })
+  const enteredCall = roots()[0]
+  check('entering append with a live proxy records the current state', saved.body?.ok === true && roots().length === 1 && enteredCall?.message?.source?.summary === '已切换为对话追加 · 代理生效中（自定义代理）', String(enteredCall?.message?.source?.summary))
+  check('entering append does not resend credentials or an address', !JSON.stringify(enteredCall?.message).includes('alice') && !JSON.stringify(enteredCall?.message).includes('127.0.0.1'))
+
+  // A registry that throws while listing agents is also just a missed notice: the
+  // routing change and its save response must remain intact.
+  const workingAgents = services.agents
+  reset()
+  try {
+    services.agents = { list() { throw new Error('agent registry unavailable') } }
+    saved = await save({ enabled: false })
+  } finally {
+    services.agents = workingAgents
+  }
+  check('a failing agent registry cannot fail the save', saved?.body?.ok === true && noticeCalls.length === 0, String(saved?.body?.ok))
+  await save({ enabled: true })
 })
 
 await section('request gate', async () => {

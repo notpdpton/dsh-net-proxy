@@ -30,6 +30,7 @@ window.__ModuleLoader__.load({
   id: '@notpdpton/dsh-net-proxy',
   factory(require) {
     const React = require('react')
+    const { Tooltip, IconWifiOutlineMedium } = require('@deepseek-ai/dsh-client-ui-primitives/client')
     const { createElement: h, useEffect, useRef, useState } = React
     const NS = 'netProxy'
     /** The Settings page this plugin owns. */
@@ -47,7 +48,7 @@ window.__ModuleLoader__.load({
     const ROUTE_PATH = '/net-proxy/state'
     const PASSWORD_REF = 'DSH_NET_PROXY_PASSWORD'
     const DEFAULTS = {
-      enabled: false, mode: 'auto', proxy: '',
+      enabled: false, promptMode: 'append', mode: 'auto', proxy: '',
       noProxy: '', authUser: '',
       probeUrl: 'https://www.google.com',
     }
@@ -55,6 +56,8 @@ window.__ModuleLoader__.load({
     const MODES = ['auto', 'system', 'custom', 'env', 'direct'].map((value) => ({
       value, label: `mode.${value}`, desc: `mode.${value}.desc`,
     }))
+    /** How the model is told about the proxy; mirrors PROMPT_MODES in the Host half. */
+    const PROMPT_MODES = ['off', 'system', 'append']
 
     /** The password is not a settings key, even when a newer Host adds metadata. */
     function settingsOf(value) {
@@ -940,6 +943,12 @@ window.__ModuleLoader__.load({
         'mode.env': '环境变量', 'mode.env.desc': '使用 DSH 进程中的 HTTP_PROXY、HTTPS_PROXY 或 ALL_PROXY。',
         'mode.direct': '直连', 'mode.direct.desc': '主动覆盖既有代理并直连；与关闭组件、保留原有设置不同。',
         'mode.off': '未启用', 'mode.none': '未配置',
+        'prompt.label': '模型提示方式',
+        'prompt.off': '不注入', 'prompt.system': '系统提示词', 'prompt.append': '对话追加',
+        'prompt.off.desc': '不向模型说明代理的存在。模型仍可从环境变量继承代理，但不会主动给需要显式代理参数的工具带上它。',
+        'prompt.system.desc': '代理生效时，把说明写入系统提示词开头。切换开关或提示方式会改写前缀，使当前对话的上下文缓存失效一次。',
+        'prompt.append.desc': '代理生效时，把说明作为一条上下文消息追加在对话历史末尾。不改写系统提示词，不破坏已有前缀缓存。',
+        'prompt.saveHint': '修改后需点「保存并应用」生效。',
         'address.label': '代理地址', 'address.auto': '优先使用的自定义地址（可选）',
         'address.placeholder': 'http://127.0.0.1:7890',
         'address.hint': '也可填写 socks5://127.0.0.1:1080；用户名和密码请在“代理认证”中配置。',
@@ -960,14 +969,16 @@ window.__ModuleLoader__.load({
         'auth.partial': '密码已写入凭据库，但代理配置未应用成功。请重试保存。',
         'chip.on': '代理已启用', 'chip.off': '代理未启用',
         'chip.onDirect': '代理已启用 · 直连', 'chip.onNone': '代理已启用 · 无可用来源',
-        'chip.onHint': '当前出站流量经代理转发（来源：{source}）。点击停用；切换会使本对话的上下文缓存失效一次。',
-        'chip.offHint': '当前直连，未经代理。点击启用；切换会使本对话的上下文缓存失效一次。',
-        'chip.directHint': '代理开关已打开，但代理来源为「直连」，流量不会走代理。点击停用；切换会使本对话的上下文缓存失效一次。',
-        'chip.noneHint': '代理开关已打开，但没有可用的代理来源，当前仍直连。点击停用；切换会使本对话的上下文缓存失效一次。',
+        'chip.onHint': '来源：{source} · 点击停用',
+        'chip.offHint': '点击启用代理',
+        'chip.directHint': '直连不走代理 · 点击停用',
+        'chip.noneHint': '无可用来源 · 点击停用',
+        'chip.noteSystem': '切换会使上下文缓存失效',
+        'chip.noteAppend': '不破坏已有缓存',
         'chip.failed': '切换失败，点击重试',
-        'chip.failedHint': '切换代理失败：{detail}。点击重试。',
+        'chip.failedHint': '{detail}',
         'cache.title': '关于上下文缓存',
-        'cache.body': '开关代理会改变发给模型的提示词开头，因此切换开关后，当前对话的上下文缓存会失效一次，下一轮按未命中计费。开着不动不会再触发。',
+        'cache.body': '只有「系统提示词」方式会把说明写进提示词开头：在该方式下切换代理，或切入／切离这种方式，会改写前缀，让当前对话的上下文缓存失效一次，下一轮多一次缓存未命中。仅切换代理、或只在「不注入」与「对话追加」间切换，不改写前缀；「对话追加」只向历史末尾追加，已有缓存仍有效。',
         'advanced.title': '高级设置', 'advanced.summary': '绕过地址 · 测试目标',
         'bypass.label': '绕过代理的地址', 'bypass.placeholder': 'example.com, .internal, 10.0.0.1',
         'bypass.hint': '逗号分隔。localhost、127.0.0.1、::1 自动直连。10.*、<local> 等写法不支持。',
@@ -1023,6 +1034,12 @@ window.__ModuleLoader__.load({
         'mode.env': 'Environment', 'mode.env.desc': 'Read HTTP_PROXY, HTTPS_PROXY or ALL_PROXY from the DSH process.',
         'mode.direct': 'Direct', 'mode.direct.desc': 'Override existing proxies with direct connections. Unlike turning the component off, this changes the original routing.',
         'mode.off': 'Off', 'mode.none': 'Not configured',
+        'prompt.label': 'Model notice',
+        'prompt.off': 'No notice', 'prompt.system': 'System prompt', 'prompt.append': 'Append to chat',
+        'prompt.off.desc': 'Do not tell the model about the proxy. It can still inherit proxy variables from the environment, but will not pass a proxy explicitly to tools that require one.',
+        'prompt.system.desc': 'When a proxy is active, write the notice into the opening system prompt. Toggling the proxy or this mode changes the prefix and invalidates the context cache for this conversation once.',
+        'prompt.append.desc': 'When a proxy is active, append the notice to the conversation history as a context message. The system prompt is untouched, so the existing prefix cache stays valid.',
+        'prompt.saveHint': 'Takes effect after Save & apply.',
         'address.label': 'Proxy address', 'address.auto': 'Preferred custom address (optional)',
         'address.placeholder': 'http://127.0.0.1:7890',
         'address.hint': 'Also accepts socks5://127.0.0.1:1080. Enter user names and passwords under Authentication, not in the URL.',
@@ -1043,14 +1060,16 @@ window.__ModuleLoader__.load({
         'auth.partial': 'The password was stored, but the proxy settings could not be applied. Retry saving.',
         'chip.on': 'Proxy on', 'chip.off': 'Proxy off',
         'chip.onDirect': 'Proxy on · Direct', 'chip.onNone': 'Proxy on · No source',
-        'chip.onHint': 'Outbound traffic is being routed through the proxy (source: {source}). Click to disable; toggling invalidates the context cache for this conversation once.',
-        'chip.offHint': 'Connecting directly. Click to enable; toggling invalidates the context cache for this conversation once.',
-        'chip.directHint': 'The proxy switch is on, but the source is Direct, so traffic does not go through a proxy. Click to disable; toggling invalidates the context cache for this conversation once.',
-        'chip.noneHint': 'The proxy switch is on, but no proxy source is usable, so traffic still connects directly. Click to disable; toggling invalidates the context cache for this conversation once.',
+        'chip.onHint': 'Source: {source} · click to disable',
+        'chip.offHint': 'Click to enable the proxy',
+        'chip.directHint': 'Direct mode, not proxied · click to disable',
+        'chip.noneHint': 'No source available · click to disable',
+        'chip.noteSystem': 'switching invalidates the context cache',
+        'chip.noteAppend': 'existing cache stays valid',
         'chip.failed': 'Toggle failed — click to retry',
-        'chip.failedHint': 'Could not switch the proxy: {detail}. Click to try again.',
+        'chip.failedHint': '{detail}',
         'cache.title': 'About context caching',
-        'cache.body': 'Switching the proxy changes the start of the prompt sent to the model, so each toggle invalidates the context cache for the current conversation once — the next turn is billed as a cache miss. Leaving it on costs nothing.',
+        'cache.body': 'Only the System prompt mode writes the notice into the start of the prompt: toggling the proxy in that mode, or switching into or out of it, rewrites the prefix and invalidates the context cache for this conversation once, adding one cache miss on the next turn. Toggling the proxy alone, or switching only between No notice and Append to chat, leaves the prefix intact; Append to chat only adds to the end of the history, so the existing cache still works.',
         'advanced.title': 'Advanced settings', 'advanced.summary': 'Bypass · Test target',
         'bypass.label': 'Bypass proxy for', 'bypass.placeholder': 'example.com, .internal, 10.0.0.1',
         'bypass.hint': 'Comma separated. localhost, 127.0.0.1 and ::1 bypass automatically. Patterns such as 10.* and <local> are not supported.',
@@ -1371,6 +1390,7 @@ window.__ModuleLoader__.load({
             ? { tone: probeDirect ? 'warn' : 'success', text: t('probe.summaryOk', { ms: result.elapsedMs }), detail: probeDetail }
             : { tone: 'error', text: t('probe.summaryFailed'), detail: probeDetail }
         const sourceOptions = MODES.map((mode) => ({ value: mode.value, label: t(mode.label) }))
+        const promptOptions = PROMPT_MODES.map((value) => ({ value, label: t('prompt.' + value) }))
 
         content = h('form', {
           ref: formRef,
@@ -1406,6 +1426,23 @@ window.__ModuleLoader__.load({
               checked: draft.enabled,
               disabled: busy,
               onChange: (value) => { void model.setEnabled(value) },
+            }),
+            // How the model is told about the proxy. The options are a saved draft field,
+            // so changing one takes effect only with 保存并应用, like the source below.
+            // Each option explains its own cache cost under the control.
+            h(Row, {
+              id: 'npdpx-prompt',
+              title: t('prompt.label'),
+              desc: t('prompt.' + draft.promptMode + '.desc') + ' ' + t('prompt.saveHint'),
+              wide: true,
+              control: () => h(Segmented, {
+                id: 'npdpx-prompt-mode',
+                label: t('prompt.label'),
+                value: draft.promptMode,
+                options: promptOptions,
+                disabled: busy,
+                onChange: (value) => model.patch('promptMode', value),
+              }),
             }),
             // The source row OWNS whatever details follow it — the address field for
             // auto/custom, the status panel for system/env — so it declares itself
@@ -1688,15 +1725,16 @@ window.__ModuleLoader__.load({
 .npdpx-chip:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
 /* The error sentence is the longest transient label; let it fit instead of clipping the retry cue. */
 .npdpx-chip[data-error="true"] { max-width: 220px; color: var(--dsw-alias-state-error-primary); }
-.npdpx-chipDot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-label-dimmed); }
-/* Green only when traffic is actually routed: an enabled switch with a Direct source, or none,
-   is not a success and must not be painted like one. */
-.npdpx-chip[data-on="true"][data-active="true"] .npdpx-chipDot { background: var(--dsw-alias-state-success-primary); }
-.npdpx-chip[data-on="true"][data-active="false"] .npdpx-chipDot { background: var(--dsw-alias-state-warn-label); }
-.npdpx-chip[data-error="true"] .npdpx-chipDot { background: var(--dsw-alias-state-error-primary); }
+/* 16px outline glyph in the permission selector's icon family. One Wifi contour in every
+   state (no slash): off inherits normal label ink; switched-on is green; error red overrides
+   even while the still-unchanged switch is on. */
+.npdpx-chipIcon { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 16px; height: 16px; }
+.npdpx-chipIcon svg { display: block; width: 16px; height: 16px; }
+.npdpx-chip[data-on="true"] .npdpx-chipIcon { color: var(--dsw-alias-state-success-primary); }
+.npdpx-chip[data-error="true"] .npdpx-chipIcon { color: var(--dsw-alias-state-error-primary); }
 /* The label is the part that may give way. The tool row is shared with controls the user
    actually operates, so a long label clips rather than pushing them; the sentence it lost
-   is still in the title. */
+   is still in the tooltip. */
 .npdpx-chipText { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* The host narrows its own gaps in this row at the same breakpoint, so the chip tightens
    with it instead of being the one element that does not fit. */
@@ -1764,38 +1802,51 @@ window.__ModuleLoader__.load({
       const pending = toggle.pending === true
       const failed = typeof toggle.error === 'string' && toggle.error !== ''
       // Never let an enabled switch with no working route read as a green success: the
-      // label names the limiting state (Direct / no usable source) and the dot turns amber.
+      // label names the limiting state (Direct / no usable source) and the status icon turns amber.
       const label = failed ? t('chip.failed')
         : !on ? t('chip.off')
           : active ? t('chip.on')
             : source === 'direct' ? t('chip.onDirect') : t('chip.onNone')
-      const detail = failed ? t('chip.failedHint', { detail: toggle.error })
+      const baseDetail = failed ? t('chip.failedHint', { detail: toggle.error })
         : !on ? t('chip.offHint')
           : active ? t('chip.onHint', { source: t('mode.' + source) })
             : source === 'direct' ? t('chip.directHint') : t('chip.noneHint')
-      return h('button', {
-        type: 'button',
-        className: 'npdpx-chip',
-        role: 'switch',
-        'aria-checked': on,
-        'aria-describedby': 'npdpx-chip-detail',
-        'data-on': on ? 'true' : 'false',
-        'data-active': active ? 'true' : 'false',
-        'data-error': failed ? 'true' : undefined,
-        title: detail,
-        onClick: () => { if (!pending) void chipToggle.toggle() },
-      },
-      h('span', { className: 'npdpx-chipDot', 'aria-hidden': 'true' }),
-      h('span', { className: 'npdpx-chipText' }, label),
-      // The same sentence as the pointer tooltip, available to a screen reader and to
-      // keyboard focus (a native title is not shown on focus). Hidden visually only.
-      h('span', { id: 'npdpx-chip-detail', hidden: true }, detail))
+      // The cache cost depends on where the notice lives: only `system` rewrites the
+      // prompt prefix; `append` touches the tail only; `off` has no cost at all.
+      const promptMode = state.status?.settings?.promptMode
+      // A cache note only describes an actual routing state. In Direct/no-source
+      // or off states there is no active prompt injection to remove or add, so a
+      // warning there would be false (and the tooltip should stay short).
+      const cacheNote = failed || !active ? ''
+        : promptMode === 'system' ? t('chip.noteSystem')
+          : promptMode === 'append' ? t('chip.noteAppend') : ''
+      const detail = cacheNote === '' ? baseDetail : baseDetail + ' · ' + cacheNote
+      // Same shared Tooltip as the composer's microphone icon: a dark fixed bubble
+      // portaled to the body, shown on hover and keyboard focus, top-centred. The
+      // native title is deliberately absent so the browser cannot show a second bubble.
+      return h(Tooltip, { label: detail, side: 'top', portal: true },
+        h('button', {
+          type: 'button',
+          className: 'npdpx-chip',
+          role: 'switch',
+          'aria-checked': on,
+          'aria-describedby': 'npdpx-chip-detail',
+          'data-on': on ? 'true' : 'false',
+          'data-active': active ? 'true' : 'false',
+          'data-error': failed ? 'true' : undefined,
+          onClick: () => { if (!pending) void chipToggle.toggle() },
+        },
+        h('span', { className: 'npdpx-chipIcon', 'aria-hidden': 'true' },
+          h(IconWifiOutlineMedium, { size: 16 })),
+        h('span', { className: 'npdpx-chipText' }, label),
+        // The same sentence as the pointer tooltip stays available to assistive tech.
+        h('span', { id: 'npdpx-chip-detail', hidden: true }, detail)))
     }
 
     return {
       // Credentials enhance the form; their absence must never hide basic settings.
       inject: ['slots', 'locale'],
-      proxySettings: { MODES, PASSWORD_REF, ROUTE_PATH },
+      proxySettings: { MODES, PROMPT_MODES, PASSWORD_REF, ROUTE_PATH },
       proxyUi: { createSettingsModel, createProxyToggle, settingsOf, sameSettings, hasChanges, validateDraft, safeText, routeCredentials },
       groupBlock: GroupBlock,
       settingsPage: SettingsPage,
