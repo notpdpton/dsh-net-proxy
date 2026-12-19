@@ -1495,15 +1495,20 @@ export function apply(ctx) {
   // A plugin loaded from outside the profile faces the same constraint, which is why
   // this shape is the one that works rather than a plugin-specific invention.
   //
-  // Two fences apply, because an exact route is matched BEFORE the server's own
-  // `/api` fence and therefore never passes through it:
+  // An exact route is matched BEFORE the server's own `/api` fence and therefore
+  // never passes through the `/api` handler — but the WebServer still applies the
+  // route's own admission policy before invoking this handler. Since DSH 0.2.2-rc.2
+  // (including 0.3.0-rc.4) that policy defaults to `auth: 'required'`, and
+  // `connection.requestRejection` is gone in favour of `connection.admit`. Declare
+  // the requirement explicitly and let the host do the admission:
   //
-  //   1. `connection.requestRejection` — the host's own Host/Origin check and
-  //      browser-login gate, the same one its API applies. Read per request: the
-  //      connection service is constructed behind an async init and is absent when
-  //      this plugin mounts.
-  //   2. A loopback-only rule of our own, for a deployment old enough to have no
-  //      `connection` at all. Without it that case would fail open.
+  //   1. On a modern host (one exposing `connection.admit`) the WebServer has already
+  //      authenticated the Peer. Do not re-check the Host header here: a deployment
+  //      with `trustedHosts` is legitimately reached through a non-loopback name.
+  //   2. Older hosts still get their own `connection.requestRejection` check, read
+  //      per request because the connection service is constructed asynchronously and
+  //      is absent when this plugin mounts. Only a host exposing neither API falls
+  //      back to our loopback-only Host rule; without it that case would fail open.
   ctx.inject(['webServer'], (scoped) => {
     const webServer = scoped.get('webServer')
     if (webServer === undefined || typeof webServer.register !== 'function') return
@@ -1526,7 +1531,10 @@ export function apply(ctx) {
           return 403
         }
       }
-      // No gate available: accept loopback only. `Host` is the one header a
+      // Modern host: the WebServer has already admitted this request using the route's
+      // `auth: 'required'`. Leave trusted non-loopback authorities alone.
+      if (typeof connection?.admit === 'function') return undefined
+      // No host gate available: accept loopback only. `Host` is the one header a
       // hostile page cannot forge, which is what makes this a real fence.
       const host = String(request.headers.host ?? '')
       const hostname = host.startsWith('[') ? host.slice(0, host.indexOf(']') + 1) : host.split(':')[0]
@@ -1559,6 +1567,9 @@ export function apply(ctx) {
         webServer.register({
           kind: 'exact',
           path: ROUTE_PATH,
+          // Explicit even though 0.3.0-rc.4 already defaults to 'required': this is the
+          // route's admission contract, and the handler no longer re-checks the Host.
+          auth: 'required',
           handler: async (request, response) => {
             const refusal = refusalOf(request)
             if (refusal !== undefined) {

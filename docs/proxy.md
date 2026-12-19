@@ -179,12 +179,15 @@ Remote 的挂载方式就丢掉整段认证配置。既有路由已经过宿主�
 正确的通道是 **`webServer.register` 一个 exact 路由 + 客户端 `fetch`**。
 宿主自带的几个 Web 插件也是这么做的，`/net-proxy/state` 就是这条路径。
 
-安全上有两道闩，因为 exact 路由会在 `/api` 统一闩**之前**被匹配，不经过它：
+exact 路由在 `/api` 的统一处理之前匹配，不走 `/api` 的 handler；但 `WebServer` 仍会在调用
+handler 之前按路由自己的 `auth` 做准入。插件把准入要求显式声明为 `'required'`，并区分新旧宿主：
 
-1. `connection.requestRejection(request)` —— 宿主自己的 Host/Origin 检查与浏览器登录校验，
-   和它的 API 走同一套。**按请求读**：`connection` 服务在异步初始化之后才构造，
-   本插件挂载时它还不存在。
-2. 自己的 loopback 兜底 —— 宿主老到没有 `connection` 时用 `Host` 头判断
+1. 现代宿主（DSH 0.3.0-rc.4；`connection.admit` 取代旧的 `requestRejection`）：
+   WebServer 的 `auth: 'required'`（也是默认值）负责 Host/Origin 与登录校验。请求到达 handler
+   时已经过认证，插件不再按 `Host` 头自己拦：否则配了 `trustedHosts` 的非 loopback 地址
+   明明通过了宿主认证，却会被这里误拒成 403。
+2. 旧宿主：仍提供 `connection.requestRejection` 时按请求调用它，抛错按 403 失败关闭；
+   连它也取不到、且没有 `connection.admit` 时，才退回 loopback-only 的 `Host` 兜底
    （`Host` 是恶意页面唯一伪造不了的请求头）。实测 `127.0.0.1` / `localhost` / `[::1]`
    放行，`evil.example.com` 与 `127.0.0.1.evil.com` 都是 403。
 

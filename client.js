@@ -44,7 +44,7 @@ window.__ModuleLoader__.load({
      * page.
      */
     const PACKAGE_ID = '@notpdpton/dsh-net-proxy'
-    const PACKAGE_VERSION = '0.2.0'
+    const PACKAGE_VERSION = '0.3.0'
     const ROUTE_PATH = '/net-proxy/state'
     const PASSWORD_REF = 'DSH_NET_PROXY_PASSWORD'
     const DEFAULTS = {

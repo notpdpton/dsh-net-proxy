@@ -89,6 +89,8 @@ await section('manifest', async () => {
   check('the browser half loads immediately', manifest.dsh?.client?.immediately === true)
   check('the package runs its tests through one entry', manifest.scripts?.test === 'node test/run.mjs', manifest.scripts?.test)
   check('the package needs no runtime dependency', Object.keys(manifest.dependencies ?? {}).length === 0, JSON.stringify(manifest.dependencies))
+  check('the manifest declares the verified DSH range', manifest.engines?.dsh === '^0.3.0-rc.4', JSON.stringify(manifest.engines?.dsh))
+  check('the manifest follows the DSH 0.3.0 Node requirement', manifest.engines?.node === '^24.22.3 || >=26.13.1', JSON.stringify(manifest.engines?.node))
 
   check('main points at a real file', await manifestEntryExists(manifest.main))
   const missing = []

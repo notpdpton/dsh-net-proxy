@@ -28,7 +28,7 @@ const originUrl = `http://127.0.0.1:${origin.address().port}/`
 
 const routes = []
 const stored = new Map()
-let rejection
+let connection
 
 const credentials = {
   async resolve(ref) {
@@ -129,7 +129,7 @@ const services = {
 
 const ctx = {
   get(name) {
-    if (name === 'connection') return rejection === undefined ? undefined : { requestRejection: rejection }
+    if (name === 'connection') return connection
     return services[name]
   },
   inject(deps, callback) {
@@ -158,6 +158,7 @@ await section('registration', () => {
   check('the route is an exact route', routes[0]?.kind === 'exact', routes[0]?.kind)
   check('the route path is the namespaced one', routes[0]?.path === '/net-proxy/state', routes[0]?.path)
   check('the handler is a function', typeof routes[0]?.handler === 'function')
+  check('the route asks the host to require authentication', routes[0]?.auth === 'required', String(routes[0]?.auth))
 })
 
 /** Start the registered handler on a loopback port for the duration of the run. */
@@ -168,10 +169,10 @@ const base = `http://127.0.0.1:${server.address().port}/net-proxy/state`
 /**
  * Send one raw HTTP request to the registered handler.
  *
- * Deliberately `node:http` rather than `fetch`: the request gate is decided from
- * the `Host` header, and `Host` is a forbidden header name in the Fetch standard —
- * a fetch-based test would silently send the real loopback host and then "prove"
- * that a forged Host is admitted.
+ * Deliberately `node:http` rather than `fetch`: the legacy fallback decides from the
+ * `Host` header (a forbidden header name in Fetch, so a fetch-based test would send
+ * the real loopback host), and forging Host is also how a trusted non-loopback
+ * authority is simulated without DNS.
  *
  * @param options - method, body, and extra headers.
  * @returns the status and the parsed body.
@@ -497,23 +498,33 @@ await section('proxy change notices', async () => {
 })
 
 await section('request gate', async () => {
+  // DSH 0.3.0-rc.4: the WebServer admits the request before calling the handler, and
+  // connection exposes admit() but no requestRejection(). A trusted non-loopback
+  // authority must pass through — re-checking Host here would break trustedHosts.
+  connection = { admit: () => ({ peer: { id: 'test-peer' } }) }
+  const trustedHost = await post('status', {}, { headers: { host: 'trusted.example' } })
+  check('an admitted non-loopback Host is not refused again by the handler',
+    trustedHost.status === 200 && trustedHost.body?.ok === true, String(trustedHost.status))
+
+  // Older hosts keep their own gate, and a throwing gate still fails closed.
+  connection = { requestRejection: () => 403 }
+  const gated = await post('status')
+  check('the legacy host gate is still honoured', gated.status === 403, String(gated.status))
+  connection = { requestRejection: () => undefined }
+  const admitted = await post('status')
+  check('the legacy gate can admit too', admitted.status === 200)
+  connection = { requestRejection: () => { throw new Error('gate exploded') } }
+  const thrown = await post('status')
+  check('a throwing legacy gate fails closed', thrown.status === 403, String(thrown.status))
+
+  // No connection service at all: loopback-only fallback, as on very old hosts.
+  connection = undefined
   const foreignHost = await post('status', {}, { headers: { host: 'evil.example' } })
-  check('a non-loopback Host header is refused', foreignHost.status === 403, String(foreignHost.status))
+  check('without any host gate a non-loopback Host is refused', foreignHost.status === 403, String(foreignHost.status))
   check('the refusal is a JSON refusal', foreignHost.body?.ok === false)
 
   const loopbackHost = await post('status', {}, { headers: { host: '127.0.0.1' } })
-  check('a loopback Host header is admitted', loopbackHost.status === 200 && loopbackHost.body?.ok === true)
-
-  rejection = () => 403
-  const gated = await post('status')
-  check('the host own gate wins when present', gated.status === 403, String(gated.status))
-  rejection = () => undefined
-  const admitted = await post('status')
-  check('the gate can admit too', admitted.status === 200)
-  rejection = () => { throw new Error('gate exploded') }
-  const thrown = await post('status')
-  check('a throwing gate fails closed', thrown.status === 403, String(thrown.status))
-  rejection = undefined
+  check('without any host gate a loopback Host is admitted', loopbackHost.status === 200 && loopbackHost.body?.ok === true)
 })
 
 
